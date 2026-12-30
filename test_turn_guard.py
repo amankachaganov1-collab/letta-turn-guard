@@ -1,4 +1,8 @@
-"""Unit and live letta-client 1.12.1 MockTransport tests for letta-turn-guard."""
+"""Tests on the real letta-client. Only the network is replaced: FakeLetta answers like the server 0.16.8 source reads.
+
+What it copies from the server: the user message is stored when the first step ends, not when the request
+arrives; an approval answer keeps no otid; an approval that is already settled gets a 200 whatever it says.
+"""
 
 from __future__ import annotations
 
@@ -7,575 +11,664 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
-from letta_client import APIConnectionError, ConflictError, Letta
+from letta_client import APIConnectionError, BadRequestError, ConflictError, Letta, RateLimitError, UnprocessableEntityError
 
+import letta_turn_guard
 from letta_turn_guard import (
+    ApprovalConflictError,
     DeliveryUncertainError,
     PayloadMismatchError,
     PendingApprovalError,
     TurnGuard,
+    TurnGuardError,
     deterministic_otid,
     find_unresolved_approvals,
 )
 
-
-def _ok_turn_body(otid: str | None = None, msg_id: str = "msg-ok-1") -> dict[str, Any]:
-    msg: dict[str, Any] = {
-        "id": msg_id,
-        "date": "2026-12-30T00:00:00Z",
-        "message_type": "assistant_message",
-        "content": "Done.",
-    }
-    if otid is not None:
-        msg["otid"] = otid
-    return {
-        "messages": [msg],
-        "stop_reason": {"stop_reason": "end_turn"},
-        "usage": {
-            "completion_tokens": 5,
-            "prompt_tokens": 10,
-            "step_count": 1,
-            "total_tokens": 15,
-        },
-    }
+AGENT = "agent-1"
+START = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
 
 
-def _make_letta(handler: Any, *, max_retries: int = 2) -> Letta:
-    return Letta(
-        api_key="test-key",
-        base_url="http://mock.letta.local",
-        max_retries=max_retries,
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-    )
+class Clock:
+    def __init__(self):
+        self.now, self.sleeps, self.on_sleep = START, [], None
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += timedelta(seconds=seconds)
+        if self.on_sleep:
+            self.on_sleep()
 
 
-def test_502_after_commit_reconciles_by_otid_without_duplicate_post(tmp_path: Path) -> None:
-    """When server commits the turn then drops with 502, TurnGuard reconciles via history and never re-POSTs."""
-    post_bodies: list[dict[str, Any]] = []
-    history: list[dict[str, Any]] = []
+class FakeLetta:
+    def __init__(self):
+        self.clock = Clock()
+        self.history = [{"id": "message-system", "message_type": "system_message", "content": "You are an agent."}]
+        self.posts, self.active, self.script = [], False, []
+        self.messages_down = self.runs_down = False
+        self.after_messages_read = None
 
-    def handler(req: httpx.Request) -> httpx.Response:
-        if req.method == "POST":
-            body = json.loads(req.content)
-            post_bodies.append(body)
-            otid = body["messages"][0]["otid"]
-            # Simulate server committing the user message before gateway returns 502.
-            history.append(
-                {
-                    "id": "msg-user-committed-1",
-                    "date": "2026-12-30T00:00:01Z",
-                    "message_type": "user_message",
-                    "content": body["messages"][0]["content"],
-                    "otid": otid,
-                }
-            )
-            return httpx.Response(502, json={"detail": "Gateway timeout after commit"})
-        if req.method == "GET":
-            return httpx.Response(200, json=history)
-        return httpx.Response(404)
+    def add(self, **msg):
+        msg.setdefault("id", f"message-{len(self.history)}")
+        msg.setdefault("date", self.clock.now.isoformat())
+        self.history.append(msg)
+        return msg["id"]
 
-    # Deliberately pass a client with default max_retries=2 to prove TurnGuard disables blind SDK retries.
-    client = _make_letta(handler, max_retries=2)
-    guard = TurnGuard(client, tmp_path / "outbox.db", max_attempts=3)
+    def save(self, message):
+        """The first step has ended: the user message and the agent's answer are stored."""
+        self.add(message_type="user_message", content=message["content"], otid=message["otid"])
+        self.add(message_type="assistant_message", content="Done.")
 
-    res = guard.send_turn("agent-1", "order-42-refund", "Refund order #42")
-    assert res.status == "reconciled_remote"
-    assert res.attempts == 1
-    assert res.remote_message_id == "msg-user-committed-1"
-    assert len(post_bodies) == 1
-    assert post_bodies[0]["messages"][0]["otid"] == deterministic_otid(
-        "turn", "agent-1", "order-42-refund"
-    )
+    def request_approval(self, *tool_ids, request_id="message-request", age=0):
+        calls = [{"name": "pay", "arguments": "{}", "tool_call_id": t} for t in tool_ids]
+        date = (self.clock.now - timedelta(seconds=age)).isoformat()
+        return self.add(id=request_id, message_type="approval_request_message", tool_call=calls[0], tool_calls=calls, date=date)
 
-    # Second call replays locally without hitting the network at all.
-    replay = guard.send_turn("agent-1", "order-42-refund", "Refund order #42")
-    assert replay.status == "replayed_local"
-    assert len(post_bodies) == 1
+    def answer(self, *votes, request_id="message-request"):
+        """votes: (tool_call_id, approve) pairs."""
+        self.add(message_type="approval_response_message", approval_request_id=request_id, approve=votes[0][1],
+                 approvals=[{"type": "approval", "tool_call_id": t, "approve": a} for t, a in votes])
 
+    @staticmethod
+    def ok():
+        return httpx.Response(200, json={
+            "messages": [{"id": "message-reply", "date": START.isoformat(), "message_type": "assistant_message", "content": "ok"}],
+            "stop_reason": {"stop_reason": "end_turn"},
+            "usage": {"completion_tokens": 1, "prompt_tokens": 1, "step_count": 1, "total_tokens": 2},
+        })
 
-def test_502_before_commit_retries_safely_with_same_otid(tmp_path: Path) -> None:
-    """When server rejects with 502 before committing, TurnGuard sees empty history and retries with identical otid."""
-    post_otids: list[str] = []
+    def normal(self, message, _request):
+        if message.get("type") == "approval":
+            self.answer(*[(a["tool_call_id"], a["approve"]) for a in message["approvals"]], request_id=message["approval_request_id"])
+        else:
+            self.save(message)
+        return self.ok()
 
-    def handler(req: httpx.Request) -> httpx.Response:
-        if req.method == "POST":
-            body = json.loads(req.content)
-            otid = body["messages"][0]["otid"]
-            post_otids.append(otid)
-            if len(post_otids) == 1:
-                return httpx.Response(502, json={"detail": "Upstream unreachable before commit"})
-            return httpx.Response(200, json=_ok_turn_body(otid=otid, msg_id="msg-ok-2"))
-        if req.method == "GET":
-            return httpx.Response(200, json=[])
-        return httpx.Response(404)
-
-    guard = TurnGuard(_make_letta(handler, max_retries=2), tmp_path / "outbox.db", max_attempts=3)
-    res = guard.send_turn("agent-1", "turn-retry-1", "Check invoice status")
-    assert res.status == "sent"
-    assert res.attempts == 2
-    assert len(post_otids) == 2
-    assert post_otids[0] == post_otids[1]
-
-
-def test_409_pending_approval_fails_closed_after_single_post(tmp_path: Path) -> None:
-    """Default on_pending_approval='fail' stops after 1 POST even when the pending approval is stale."""
-    post_count = 0
-    now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
-    history = [
-        {
-            "id": "msg-apr-req-99",
-            "date": (now - timedelta(seconds=900)).isoformat(),
-            "message_type": "approval_request_message",
-            "tool_call": {
-                "name": "charge_card",
-                "arguments": '{"amount": 50}',
-                "tool_call_id": "tc-charge-1",
-            },
-        }
-    ]
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        nonlocal post_count
-        if req.method == "POST":
-            post_count += 1
-            return httpx.Response(409, json={"detail": "PENDING_APPROVAL"})
-        if req.method == "GET":
-            return httpx.Response(200, json=history)
-        return httpx.Response(404)
-
-    guard = TurnGuard(
-        _make_letta(handler, max_retries=2),
-        tmp_path / "outbox.db",
-        clock_fn=lambda: now,
-    )
-    with pytest.raises(PendingApprovalError) as exc_info:
-        guard.send_turn("agent-1", "turn-blocked", "Continue task")
-
-    assert post_count == 1
-    assert len(exc_info.value.pending) == 1
-    assert exc_info.value.pending[0].approval_request_id == "msg-apr-req-99"
-    assert exc_info.value.pending[0].tool_call_ids == ("tc-charge-1",)
+    def __call__(self, request):
+        if request.method == "POST":
+            message = json.loads(request.content)["messages"][0]
+            self.posts.append(message)
+            step = self.script.pop(0) if self.script else self.normal
+            return step(message, request)
+        if request.url.path.startswith("/v1/runs"):
+            assert request.url.params["agent_id"] == AGENT and request.url.params["active"] == "true"
+            if self.runs_down:
+                return httpx.Response(403, json={"detail": "no"})
+            return httpx.Response(200, json=[{"id": "run-1", "agent_id": AGENT}] if self.active else [])
+        if self.messages_down:
+            return httpx.Response(403, json={"detail": "no"})
+        query, items = request.url.params, list(self.history)
+        if "after" in query:
+            ids = [m["id"] for m in items]
+            items = items[ids.index(query["after"]) + 1 :]
+        if query.get("order") == "desc":
+            items.reverse()
+        response = httpx.Response(200, json=items[: int(query["limit"])])
+        if self.after_messages_read:
+            self.after_messages_read()
+        return response
 
 
-def test_409_deny_stale_recovers_parallel_tool_approval_and_delivers_turn(tmp_path: Path) -> None:
-    """Stale orphaned parallel approval is denied once and the blocked turn succeeds."""
-    now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
-    stale_ts = (now - timedelta(seconds=900)).isoformat()
-    blocked = True
-    posted_payloads: list[dict[str, Any]] = []
-    history: list[dict[str, Any]] = [
-        {
-            "id": "msg-apr-stale-1",
-            "date": stale_ts,
-            "message_type": "approval_request_message",
-            "tool_calls": [
-                {"name": "run_sql", "arguments": "{}", "tool_call_id": "tc-1"},
-                {"name": "send_email", "arguments": "{}", "tool_call_id": "tc-2"},
-            ],
-        }
-    ]
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        nonlocal blocked
-        if req.method == "GET":
-            return httpx.Response(200, json=history)
-        if req.method == "POST":
-            body = json.loads(req.content)
-            posted_payloads.append(body)
-            first = body["messages"][0]
-            if first.get("type") == "approval":
-                assert first["approve"] is False
-                assert first["approval_request_id"] == "msg-apr-stale-1"
-                assert first["otid"] == deterministic_otid("apr", "agent-1", "msg-apr-stale-1")
-                assert [a["tool_call_id"] for a in first["approvals"]] == ["tc-1", "tc-2"]
-                blocked = False
-                history.append(
-                    {
-                        "id": "msg-apr-resp-1",
-                        "date": now.isoformat(),
-                        "message_type": "approval_response_message",
-                        "approval_request_id": "msg-apr-stale-1",
-                        "approve": False,
-                        "otid": first["otid"],
-                    }
-                )
-                return httpx.Response(200, json=_ok_turn_body(otid=first["otid"], msg_id="msg-apr-resp-1"))
-            if blocked:
-                return httpx.Response(409, json={"detail": "PENDING_APPROVAL"})
-            return httpx.Response(200, json=_ok_turn_body(otid=first["otid"], msg_id="msg-turn-unblocked"))
-        return httpx.Response(404)
-
-    guard = TurnGuard(
-        _make_letta(handler, max_retries=2),
-        tmp_path / "outbox.db",
-        clock_fn=lambda: now,
-    )
-    res = guard.send_turn(
-        "agent-1",
-        "turn-after-orphan",
-        "Summarize today's logs",
-        on_pending_approval="deny_stale",
-        stale_after_seconds=300.0,
-    )
-    assert res.status == "sent"
-    assert res.recovered_approvals == ("msg-apr-stale-1",)
-    assert res.remote_message_id == "msg-turn-unblocked"
-    assert len(posted_payloads) == 3  # 1st turn (409) -> deny approval -> 2nd turn (200)
+def lost(message, request):
+    raise httpx.ReadTimeout("read timed out", request=request)
 
 
-def test_409_deny_stale_refuses_to_auto_deny_fresh_approval(tmp_path: Path) -> None:
-    """An approval younger than stale_after_seconds must NOT be auto-denied."""
-    now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
-    fresh_ts = (now - timedelta(seconds=30)).isoformat()
-    posts: list[dict[str, Any]] = []
-    history = [
-        {
-            "id": "msg-apr-fresh-1",
-            "date": fresh_ts,
-            "message_type": "approval_request_message",
-            "tool_call": {"name": "delete_file", "arguments": "{}", "tool_call_id": "tc-fresh"},
-        }
-    ]
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        if req.method == "GET":
-            return httpx.Response(200, json=history)
-        if req.method == "POST":
-            posts.append(json.loads(req.content))
-            return httpx.Response(409, json={"detail": "PENDING_APPROVAL"})
-        return httpx.Response(404)
-
-    guard = TurnGuard(
-        _make_letta(handler, max_retries=2),
-        tmp_path / "outbox.db",
-        clock_fn=lambda: now,
-    )
-    with pytest.raises(PendingApprovalError) as exc_info:
-        guard.send_turn(
-            "agent-1",
-            "turn-fresh-block",
-            "Ping",
-            on_pending_approval="deny_stale",
-            stale_after_seconds=300.0,
-        )
-    assert len(posts) == 1  # Never posted a deny
-    assert exc_info.value.pending[0].approval_request_id == "msg-apr-fresh-1"
+def fails(status, body="error"):
+    return lambda message, request: httpx.Response(status, json={"detail": body})
 
 
-def test_submit_approval_reconciles_no_tool_call_awaiting_error(tmp_path: Path) -> None:
-    """If an approval already cleared on the server, 'No tool call is currently awaiting approval' reconciles cleanly."""
-    history = [
-        {
-            "id": "msg-apr-req-7",
-            "date": "2026-12-30T11:00:00Z",
-            "message_type": "approval_request_message",
-            "tool_call": {"name": "deploy", "arguments": "{}", "tool_call_id": "tc-7"},
-        },
-        {
-            "id": "msg-apr-resp-7",
-            "date": "2026-12-30T11:00:05Z",
-            "message_type": "approval_response_message",
-            "approval_request_id": "msg-apr-req-7",
-            "approve": True,
-        },
-    ]
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        if req.method == "POST":
-            return httpx.Response(
-                400,
-                json={"detail": "No tool call is currently awaiting approval"},
-            )
-        if req.method == "GET":
-            return httpx.Response(200, json=history)
-        return httpx.Response(404)
-
-    guard = TurnGuard(_make_letta(handler), tmp_path / "outbox.db")
-    res = guard.submit_approval("agent-1", "msg-apr-req-7", approve=True, tool_call_ids=("tc-7",))
-    assert res.status == "reconciled_remote"
-    assert res.attempts == 1
+def blocked_by(request_id):
+    return fails(409, {"code": "PENDING_APPROVAL", "message": "waiting", "pending_request_id": request_id})
 
 
-def test_submit_approval_rejects_decision_flip(tmp_path: Path) -> None:
-    """Attempting to flip approve=True to approve=False for the same approval_request_id raises PayloadMismatchError."""
-    posts = 0
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        nonlocal posts
-        posts += 1
-        return httpx.Response(200, json=_ok_turn_body())
-
-    guard = TurnGuard(_make_letta(handler), tmp_path / "outbox.db")
-    first = guard.submit_approval("agent-1", "msg-apr-1", approve=True, tool_call_ids=("tc-1",))
-    assert first.status == "sent"
-    replay = guard.submit_approval("agent-1", "msg-apr-1", approve=True, tool_call_ids=("tc-1",))
-    assert replay.status == "replayed_local"
-    assert posts == 1
-
-    with pytest.raises(PayloadMismatchError):
-        guard.submit_approval("agent-1", "msg-apr-1", approve=False, tool_call_ids=("tc-1",))
+@pytest.fixture
+def server():
+    return FakeLetta()
 
 
-def test_submit_approval_503_backoff_and_exhaustion(tmp_path: Path) -> None:
-    """Persistent 503 on submit_approval sleeps with backoff and raises DeliveryUncertainError."""
-    posts = 0
-    sleeps: list[float] = []
+@pytest.fixture
+def new_guard(server, tmp_path):
+    def make(**options):
+        http = httpx.Client(transport=httpx.MockTransport(server))
+        client = Letta(api_key="test", base_url="http://letta.test", http_client=http)
+        return TurnGuard(client, tmp_path / "turns.db", sleep_fn=server.clock.sleep, clock_fn=server.clock, **options)
 
-    def handler(req: httpx.Request) -> httpx.Response:
-        nonlocal posts
-        if req.method == "POST":
-            posts += 1
-            return httpx.Response(503, json={"detail": "Service unavailable"})
-        if req.method == "GET":
-            return httpx.Response(200, json=[])
-        return httpx.Response(404)
-
-    guard = TurnGuard(
-        _make_letta(handler),
-        tmp_path / "outbox.db",
-        max_attempts=3,
-        backoff_seconds=0.1,
-        sleep_fn=sleeps.append,
-    )
-    with pytest.raises(DeliveryUncertainError):
-        guard.submit_approval("agent-1", "msg-apr-down", approve=False, tool_call_ids=("tc-x",))
-    assert posts == 3
-    assert sleeps == [0.1, 0.2]
+    return make
 
 
-def test_turn_key_payload_mismatch_raises(tmp_path: Path) -> None:
-    """Reusing turn_key with different content fails closed."""
-    def handler(req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=_ok_turn_body())
-
-    guard = TurnGuard(_make_letta(handler), tmp_path / "outbox.db")
-    guard.send_turn("agent-1", "k1", "Pay $10")
-    with pytest.raises(PayloadMismatchError):
-        guard.send_turn("agent-1", "k1", "Pay $999")
+def status_of(guard, kind="turn"):
+    with letta_turn_guard._connect(guard.db_path) as conn:
+        return conn.execute("SELECT status FROM outbox WHERE kind = ?", (kind,)).fetchone()[0]
 
 
-def test_crash_recovery_across_fresh_guard_instance(tmp_path: Path) -> None:
-    """A brand-new TurnGuard after process crash reconciles an IN_FLIGHT turn before sending anything."""
-    db_file = tmp_path / "crash.db"
-    posts = 0
-    history: list[dict[str, Any]] = []
-
-    def crash_handler(req: httpx.Request) -> httpx.Response:
-        nonlocal posts
-        if req.method == "POST":
-            posts += 1
-            body = json.loads(req.content)
-            history.append(
-                {
-                    "id": "msg-committed-before-crash",
-                    "date": "2026-12-30T12:00:00Z",
-                    "message_type": "user_message",
-                    "content": body["messages"][0]["content"],
-                    "otid": body["messages"][0]["otid"],
-                }
-            )
-            raise httpx.ReadTimeout("Simulated mid-step socket drop")
-        if req.method == "GET":
-            # Simulate reconcile also failing before process dies on first run
-            raise httpx.ConnectError("Network down during crash")
-        return httpx.Response(404)
-
-    g1 = TurnGuard(_make_letta(crash_handler), db_file, max_attempts=1)
-    with pytest.raises(APIConnectionError):
-        g1.send_turn("agent-1", "crash-turn-1", "Update customer tier")
-    assert posts == 1
-
-    # Process restarts with healthy network: must reconcile via GET without issuing a 2nd POST!
-    def recovered_handler(req: httpx.Request) -> httpx.Response:
-        nonlocal posts
-        if req.method == "POST":
-            posts += 1
-            return httpx.Response(200, json=_ok_turn_body())
-        if req.method == "GET":
-            return httpx.Response(200, json=history)
-        return httpx.Response(404)
-
-    g2 = TurnGuard(_make_letta(recovered_handler), db_file, max_attempts=3)
-    res = g2.send_turn("agent-1", "crash-turn-1", "Update customer tier")
-    assert res.status == "reconciled_remote"
-    assert res.remote_message_id == "msg-committed-before-crash"
-    assert posts == 1
+# --- the problem, without the guard ---------------------------------------------------------------
 
 
-def test_409_active_run_without_pending_approval_reraises_immediately(tmp_path: Path) -> None:
-    """A 409 conflict with no pending approvals in history must not loop or invent approvals."""
-    posts = 0
+@pytest.mark.parametrize("status", [502, 409])
+def test_plain_client_sends_three_times_and_no_key(status):
+    seen = []
 
-    def handler(req: httpx.Request) -> httpx.Response:
-        nonlocal posts
-        if req.method == "POST":
-            posts += 1
-            return httpx.Response(409, json={"detail": "Conversation is busy: active run"})
-        if req.method == "GET":
-            return httpx.Response(200, json=[])
-        return httpx.Response(404)
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(status, json={"detail": "x"}, headers={"retry-after-ms": "1"})
 
-    guard = TurnGuard(_make_letta(handler, max_retries=2), tmp_path / "outbox.db")
-    with pytest.raises(ConflictError):
-        guard.send_turn("agent-1", "busy-1", "Hello", on_pending_approval="deny_stale")
-    assert posts == 1
-
-
-def test_400_client_error_does_not_retry(tmp_path: Path) -> None:
-    """Deterministic 4xx errors fail immediately after 1 attempt."""
-    posts = 0
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        nonlocal posts
-        posts += 1
-        return httpx.Response(422, json={"detail": "Validation error"})
-
-    guard = TurnGuard(_make_letta(handler), tmp_path / "outbox.db", max_attempts=3)
+    client = Letta(api_key="t", base_url="http://letta.test", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
     with pytest.raises(Exception):
-        guard.send_turn("agent-1", "bad-1", "Hello")
-    assert posts == 1
+        client.agents.messages.create(agent_id=AGENT, input="Refund invoice 42")
+    assert len(seen) == 3
+    assert not any("idempotency" in name.lower() for name in seen[0].headers)
+    assert "otid" not in seen[0].content.decode()
 
 
-def test_exhausted_503_raises_delivery_uncertain_with_backoff(tmp_path: Path) -> None:
-    """Persistent 503 with empty history exhausts max_attempts, sleeps with backoff, and raises DeliveryUncertainError."""
-    posts = 0
-    sleeps: list[float] = []
+# --- lost replies ---------------------------------------------------------------------------------
 
-    def handler(req: httpx.Request) -> httpx.Response:
-        nonlocal posts
-        if req.method == "POST":
-            posts += 1
-            return httpx.Response(503, json={"detail": "Service unavailable"})
-        if req.method == "GET":
-            return httpx.Response(200, json=[])
-        return httpx.Response(404)
 
-    guard = TurnGuard(
-        _make_letta(handler),
-        tmp_path / "outbox.db",
-        max_attempts=3,
-        backoff_seconds=0.25,
-        sleep_fn=sleeps.append,
-    )
+@pytest.mark.parametrize("failure", [lost, fails(502), fails(408), fails(504)])
+def test_lost_reply_but_the_turn_is_in_the_history(server, new_guard, failure):
+    def step(message, request):
+        server.save(message)
+        return failure(message, request)
+
+    server.script = [step]
+    result = new_guard().send_turn(AGENT, "refund-42", "Refund invoice 42")
+    assert (result.status, result.attempts, len(server.posts)) == ("reconciled_remote", 1, 1)
+    assert result.remote_message_id == server.history[1]["id"]
+    assert server.posts[0] == {"role": "user", "content": "Refund invoice 42", "otid": deterministic_otid(AGENT, "refund-42")}
+
+
+def test_first_step_ends_while_we_wait(server, new_guard):
+    server.script = [lost]
+    server.clock.on_sleep = lambda: len(server.clock.sleeps) == 4 and server.save(server.posts[0])
+    result = new_guard().send_turn(AGENT, "k", "Refund")
+    assert (result.status, len(server.posts), server.clock.sleeps) == ("reconciled_remote", 1, [2.0] * 4)
+
+
+@pytest.mark.parametrize("failure", [lost, fails(500), fails(502), fails(504), fails(408)])
+def test_first_step_still_running_is_not_sent_again(server, new_guard, failure):
+    server.script = [failure]
+    with pytest.raises(DeliveryUncertainError) as first:
+        new_guard().send_turn(AGENT, "k", "Refund")
+    assert first.value.retry_after_seconds == 900
+    assert sum(server.clock.sleeps) == 30
+    server.clock.now += timedelta(seconds=600)
+    with pytest.raises(DeliveryUncertainError) as second:
+        new_guard().send_turn(AGENT, "k", "Refund")
+    assert 0 < second.value.retry_after_seconds < 300
+    assert len(server.posts) == 1
+    server.save(server.posts[0])
+    assert new_guard().send_turn(AGENT, "k", "Refund").status == "reconciled_remote"
+    assert len(server.posts) == 1
+
+
+def test_sent_again_only_after_settling_with_an_idle_agent(server, new_guard):
+    server.script = [lost]
     with pytest.raises(DeliveryUncertainError):
-        guard.send_turn("agent-1", "down-1", "Hello")
-    assert posts == 3
-    assert sleeps == [0.25, 0.5]
+        new_guard().send_turn(AGENT, "k", "Refund")
+    server.clock.now += timedelta(seconds=901)
+    result = new_guard().send_turn(AGENT, "k", "Refund")
+    assert (result.status, result.attempts, len(server.posts)) == ("sent", 2, 2)
+    assert server.posts[0] == server.posts[1]
 
 
-def test_find_unresolved_approvals_ignores_resolved_entries() -> None:
-    now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
-    messages = [
-        {
-            "id": "apr-done",
-            "date": "2026-12-30T11:00:00Z",
-            "message_type": "approval_request_message",
-            "tool_call": {"tool_call_id": "tc-done"},
-        },
-        {
-            "id": "resp-done",
-            "date": "2026-12-30T11:01:00Z",
-            "message_type": "approval_response_message",
-            "approval_request_id": "apr-done",
-            "approve": True,
-        },
-        {
-            "id": "apr-open",
-            "date": "2026-12-30T11:50:00Z",
-            "message_type": "approval_request_message",
-            "tool_calls": [{"tool_call_id": "tc-open-1"}, {"tool_call_id": "tc-open-2"}],
-        },
-    ]
-    unresolved = find_unresolved_approvals(messages, now=now)
-    assert len(unresolved) == 1
-    assert unresolved[0].approval_request_id == "apr-open"
-    assert unresolved[0].tool_call_ids == ("tc-open-1", "tc-open-2")
-    assert unresolved[0].age_seconds == pytest.approx(600.0)
+@pytest.mark.parametrize("trouble", ["active", "runs_down", "messages_down"])
+def test_after_settling_any_doubt_still_blocks(server, new_guard, trouble):
+    server.script = [lost]
+    with pytest.raises(DeliveryUncertainError):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    server.clock.now += timedelta(hours=5)
+    setattr(server, trouble, True)
+    with pytest.raises(DeliveryUncertainError):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    assert len(server.posts) == 1
 
 
-def test_validation_guards_and_deterministic_otid(tmp_path: Path) -> None:
-    assert deterministic_otid("turn", "a1", "k1") == deterministic_otid("turn", "a1", "k1")
-    assert deterministic_otid("turn", "a1", "k1") != deterministic_otid("turn", "a1", "k2")
-    assert deterministic_otid("turn", "a1", "k1") != deterministic_otid("turn", "a2", "k1")
+def test_run_that_ends_between_the_two_checks(server, new_guard):
+    server.script = [lost]
+    with pytest.raises(DeliveryUncertainError):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    server.clock.now += timedelta(hours=5)
+    server.active = True
 
-    with pytest.raises(ValueError):
-        deterministic_otid("turn", "", "k1")
-    with pytest.raises(ValueError):
-        deterministic_otid("turn", "a1", "  ")
-    with pytest.raises(ValueError):
-        TurnGuard(object(), tmp_path / "x.db", max_attempts=0)
-    with pytest.raises(ValueError):
-        TurnGuard(object(), tmp_path / "x.db", reconcile_limit=0)
-    with pytest.raises(ValueError):
-        TurnGuard(object(), tmp_path / "x.db", backoff_seconds=-1.0)
+    def finish():
+        if server.active:
+            server.active = False
+            server.save(server.posts[0])
 
-    guard = TurnGuard(object(), tmp_path / "x.db")
-    with pytest.raises(ValueError):
-        guard.send_turn("agent-1", "k1", "   ")
-    with pytest.raises(ValueError):
-        guard.send_turn("agent-1", "k1", "hi", on_pending_approval="invalid")  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
-        guard.recover_pending_approvals("agent-1", stale_after_seconds=-5.0)
-    with pytest.raises(ValueError):
-        guard.submit_approval("agent-1", "", approve=True)
+    server.after_messages_read = finish
+    with pytest.raises(DeliveryUncertainError):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    assert new_guard().send_turn(AGENT, "k", "Refund").status == "reconciled_remote"
+    assert len(server.posts) == 1
 
 
-def test_cli_status_prints_valid_json(tmp_path: Path) -> None:
-    db_file = tmp_path / "cli.db"
+def test_process_dies_while_waiting_for_the_reply(server, new_guard):
+    def die(message, request):
+        raise KeyboardInterrupt
 
-    def handler(req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=_ok_turn_body())
-
-    guard = TurnGuard(_make_letta(handler), db_file)
-    guard.send_turn("agent-1", "cli-k1", "Hello CLI")
-
-    proc = subprocess.run(
-        [sys.executable, str(Path(__file__).with_name("letta_turn_guard.py")), "status", "--db", str(db_file)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    data = json.loads(proc.stdout)
-    assert data["turns_total"] == 1
-    assert data["turns_committed"] == 1
-    assert data["turns"][0]["turn_key"] == "cli-k1"
+    server.script = [die]
+    with pytest.raises(KeyboardInterrupt):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    with pytest.raises(DeliveryUncertainError):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    server.save(server.posts[0])
+    assert new_guard().send_turn(AGENT, "k", "Refund").status == "reconciled_remote"
+    assert len(server.posts) == 1
 
 
-def test_raw_letta_client_repro_502_duplicates_and_409_storm() -> None:
-    """Prove the baseline failure mode directly on real letta-client 1.12.1."""
-    posts_502: list[dict[str, Any]] = []
+def test_turn_is_found_far_back_in_a_busy_history(server, new_guard):
+    for i in range(130):
+        server.add(message_type="assistant_message", content="old")
 
-    def handler_502(req: httpx.Request) -> httpx.Response:
-        posts_502.append(
-            {
-                "headers": dict(req.headers),
-                "body": json.loads(req.content),
-            }
-        )
-        if len(posts_502) < 3:
-            return httpx.Response(502, json={"detail": "Bad Gateway after commit"})
-        return httpx.Response(200, json=_ok_turn_body())
+    def step(message, request):
+        for i in range(150):
+            server.add(message_type="assistant_message", content="another conversation")
+        server.save(message)
+        for i in range(150):
+            server.add(message_type="assistant_message", content="step")
+        return lost(message, request)
 
-    raw = _make_letta(handler_502, max_retries=2)
-    raw.agents.messages.create(agent_id="agent-1", input="Refund invoice #42")
-    assert len(posts_502) == 3
-    assert not any("idempotency" in k.lower() for k in posts_502[0]["headers"])
-    assert "otid" not in json.dumps(posts_502[0]["body"])
+    server.script = [step]
+    assert new_guard().send_turn(AGENT, "k", "Refund").status == "reconciled_remote"
 
-    posts_409: list[str] = []
 
-    def handler_409(req: httpx.Request) -> httpx.Response:
-        posts_409.append(str(req.url))
-        return httpx.Response(
-            409,
-            json={"detail": "CONFLICT: PENDING_APPROVAL waiting for tool call"},
-        )
+def test_history_too_long_to_read_is_not_an_empty_history(server, new_guard):
+    def step(message, request):
+        for i in range(60):
+            server.add(message_type="assistant_message", content="step")
+        return lost(message, request)
 
-    raw_409 = _make_letta(handler_409, max_retries=2)
+    server.script = [step]
+    with pytest.raises(DeliveryUncertainError):
+        new_guard(max_scan=50).send_turn(AGENT, "k", "Refund")
+    server.clock.now += timedelta(hours=5)
+    with pytest.raises(DeliveryUncertainError):
+        new_guard(max_scan=50).send_turn(AGENT, "k", "Refund")
+    assert len(server.posts) == 1
+
+
+# --- requests that certainly did not arrive -------------------------------------------------------
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
+def test_no_connection_is_retried_with_backoff(server, new_guard, error):
+    def refuse(message, request):
+        raise error("no", request=request)
+
+    server.script = [refuse, refuse]
+    result = new_guard().send_turn(AGENT, "k", "Refund")
+    assert (result.status, result.attempts, server.clock.sleeps) == ("sent", 3, [0.5, 1.0])
+
+
+def test_no_connection_at_all_raises_the_sdk_error_and_can_be_repeated(server, new_guard):
+    def refuse(message, request):
+        raise httpx.ConnectError("refused", request=request)
+
+    server.script = [refuse] * 3
+    with pytest.raises(APIConnectionError):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    assert len(server.posts) == 3
+    assert new_guard().send_turn(AGENT, "k", "Refund").status == "sent"
+
+
+def test_rate_limit_is_retried(server, new_guard):
+    server.script = [fails(429)]
+    assert new_guard().send_turn(AGENT, "k", "Refund").attempts == 2
+    server.script = [fails(429)] * 2
+    with pytest.raises(RateLimitError):
+        new_guard(max_attempts=2).send_turn(AGENT, "k2", "Refund")
+
+
+def test_refused_turn_is_not_retried_but_may_be_sent_later(server, new_guard):
+    server.script = [fails(422)]
+    with pytest.raises(UnprocessableEntityError):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    assert (len(server.posts), server.clock.sleeps) == (1, [])
+    assert new_guard().send_turn(AGENT, "k", "Refund").status == "sent"
+
+
+def test_error_in_a_later_step_does_not_hide_a_saved_turn(server, new_guard):
+    def step(message, request):
+        server.save(message)
+        return httpx.Response(400, json={"detail": "context window exceeded in step 3"})
+
+    server.script = [step]
+    result = new_guard().send_turn(AGENT, "k", "Refund")
+    assert (result.status, len(server.posts)) == ("reconciled_remote", 1)
+
+
+def test_refused_and_history_unreadable_is_uncertain(server, new_guard):
+    def step(message, request):
+        server.messages_down = True
+        return httpx.Response(400, json={"detail": "bad"})
+
+    server.script = [step]
+    with pytest.raises(DeliveryUncertainError):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    server.messages_down = False
+    with pytest.raises(DeliveryUncertainError):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    assert len(server.posts) == 1
+
+
+def test_nothing_is_sent_when_the_history_cannot_be_read_first(server, new_guard):
+    server.messages_down = True
+    with pytest.raises(Exception):
+        new_guard().send_turn(AGENT, "k", "Refund")
+    assert server.posts == []
+
+
+# --- workers and local record ---------------------------------------------------------------------
+
+
+def test_second_worker_while_the_first_is_waiting(server, new_guard):
+    second = []
+
+    def step(message, request):
+        with pytest.raises(DeliveryUncertainError) as err:
+            new_guard().send_turn(AGENT, "k", "Refund")
+        second.append(err.value)
+        server.save(message)
+        return server.ok()
+
+    server.script = [step]
+    assert new_guard().send_turn(AGENT, "k", "Refund").status == "sent"
+    assert (len(second), len(server.posts)) == (1, 1)
+
+
+def test_two_workers_that_saw_the_same_unsent_turn(server, new_guard, monkeypatch):
+    slow, fast = new_guard(), new_guard()
+    claim = slow._claim
+
+    def late_claim(*args):
+        fast.send_turn(AGENT, "k", "Refund")
+        return claim(*args)
+
+    monkeypatch.setattr(slow, "_claim", late_claim)
+    with pytest.raises(DeliveryUncertainError):
+        slow.send_turn(AGENT, "k", "Refund")
+    assert len(server.posts) == 1
+    assert new_guard().send_turn(AGENT, "k", "Refund").status == "replayed_local"
+
+
+def test_late_worker_does_not_move_the_starting_point(server, new_guard, monkeypatch):
+    slow, fast = new_guard(), new_guard(confirm_wait_seconds=0)
+    newest = slow._newest_message_id
+
+    def late(agent_id):
+        server.script = [lost]
+        with pytest.raises(DeliveryUncertainError):
+            fast.send_turn(AGENT, "k", "Refund")
+        server.save(server.posts[0])
+        return newest(agent_id)
+
+    monkeypatch.setattr(slow, "_newest_message_id", late)
+    assert slow.send_turn(AGENT, "k", "Refund").status == "reconciled_remote"
+    assert len(server.posts) == 1
+
+
+def test_finished_turn_is_answered_from_the_local_record(server, new_guard):
+    first = new_guard().send_turn(AGENT, "k", "Refund")
+    server.messages_down = server.runs_down = True
+    again = new_guard().send_turn(AGENT, "k", "Refund")
+    assert (first.status, again.status, len(server.posts)) == ("sent", "replayed_local", 1)
+    assert first.response.messages[0].content == "ok"
+
+
+def test_same_key_with_other_content(server, new_guard):
+    guard = new_guard()
+    guard.send_turn(AGENT, "k", "Pay 10", extra_create_kwargs={"max_steps": 3, "timeout": 5})
+    guard.send_turn(AGENT, "k", "Pay 10", extra_create_kwargs={"max_steps": 3, "timeout": 50})
+    for args, extra in ((("Pay 999",), {"max_steps": 3}), (("Pay 10",), {"max_steps": 4})):
+        with pytest.raises(PayloadMismatchError):
+            guard.send_turn(AGENT, "k", *args, extra_create_kwargs=extra)
+    with pytest.raises(PayloadMismatchError):
+        guard.send_turn(AGENT, "k", "Pay 10", role="system", extra_create_kwargs={"max_steps": 3})
+
+
+def test_mark_not_delivered_is_a_human_decision(server, new_guard):
+    guard = new_guard()
+    server.script = [lost]
+    with pytest.raises(DeliveryUncertainError):
+        guard.send_turn(AGENT, "k", "Refund")
+    guard.mark_not_delivered(AGENT, "k")
+    assert guard.send_turn(AGENT, "k", "Refund").status == "sent"
+    for key in ("k", "never-seen"):
+        with pytest.raises(TurnGuardError):
+            guard.mark_not_delivered(AGENT, key)
+    assert status_of(guard) == "COMMITTED"
+
+
+# --- a turn that is blocked by an approval --------------------------------------------------------
+
+
+def test_blocked_turn_fails_after_one_request(server, new_guard):
+    server.request_approval("call-1", age=9000)
+    server.script = [blocked_by("message-request")]
+    with pytest.raises(PendingApprovalError) as err:
+        new_guard().send_turn(AGENT, "k", "Continue")
+    assert len(server.posts) == 1
+    pending = err.value.pending[0]
+    assert (pending.approval_request_id, pending.tool_call_ids, pending.age_seconds) == ("message-request", ("call-1",), 9000)
+
+
+def test_stale_request_is_denied_once_and_the_turn_goes_through(server, new_guard):
+    server.request_approval("call-1", "call-2", age=9000)
+    server.script = [blocked_by("message-request")]
+    result = new_guard().send_turn(AGENT, "k", "Continue", on_pending_approval="deny_stale")
+    assert (result.status, result.recovered_approvals, len(server.posts)) == ("sent", ("message-request",), 3)
+    denial = server.posts[1]
+    assert denial["approve"] is False
+    assert [(a["tool_call_id"], a["approve"]) for a in denial["approvals"]] == [("call-1", False), ("call-2", False)]
+
+
+def test_only_the_request_that_letta_names_is_denied(server, new_guard):
+    server.request_approval("call-old", request_id="message-old", age=99000)
+    server.request_approval("call-new", request_id="message-new", age=9000)
+    server.script = [blocked_by("message-old")]
+    new_guard().send_turn(AGENT, "k", "Continue", on_pending_approval="deny_stale")
+    assert [p["approval_request_id"] for p in server.posts if p.get("type") == "approval"] == ["message-old"]
+
+
+@pytest.mark.parametrize("age, named", [(3500, "message-request"), (9000, "message-not-in-history")])
+def test_fresh_or_undated_request_is_never_denied(server, new_guard, age, named):
+    server.request_approval("call-1", age=age)
+    server.script = [blocked_by(named)]
+    with pytest.raises(PendingApprovalError) as err:
+        new_guard().send_turn(AGENT, "k", "Continue", on_pending_approval="deny_stale")
+    assert len(server.posts) == 1
+    assert err.value.pending[0].approval_request_id == named
+
+
+def test_only_one_denial_per_turn(server, new_guard):
+    server.request_approval("call-1", age=9000)
+
+    def denied_and_blocked_by_another(message, request):
+        server.request_approval("call-2", request_id="message-second", age=9000)
+        return server.normal(message, request)
+
+    server.script = [blocked_by("message-request"), denied_and_blocked_by_another, blocked_by("message-second")]
+    with pytest.raises(PendingApprovalError):
+        new_guard().send_turn(AGENT, "k", "Continue", on_pending_approval="deny_stale")
+    assert len(server.posts) == 3
+
+
+def test_busy_agent_is_not_mistaken_for_an_approval(server, new_guard):
+    server.request_approval("call-1", age=9000)
+    server.script = [fails(409, "CONVERSATION_BUSY")]
     with pytest.raises(ConflictError):
-        raw_409.agents.messages.create(agent_id="agent-1", input="Status update?")
-    assert len(posts_409) == 3
+        new_guard().send_turn(AGENT, "k", "Hello", on_pending_approval="deny_stale")
+    assert len(server.posts) == 1
+
+
+# --- approval answers -----------------------------------------------------------------------------
+
+
+def approve(guard, decision=True, ids=("call-1",), **options):
+    return guard.submit_approval(AGENT, "message-request", approve=decision, tool_call_ids=ids, **options)
+
+
+def test_approval_is_sent_once_and_cannot_be_flipped(server, new_guard):
+    server.request_approval("call-1")
+    guard = new_guard()
+    assert approve(guard, reason="ok").status == "sent"
+    assert server.posts[0]["reason"] == server.posts[0]["approvals"][0]["reason"] == "ok"
+    assert approve(guard).status == "replayed_local"
+    with pytest.raises(PayloadMismatchError):
+        approve(guard, decision=False)
+    assert len(server.posts) == 1
+
+
+def test_somebody_else_denied_before_us(server, new_guard):
+    server.request_approval("call-1")
+    server.answer(("call-1", False))
+    for _ in range(2):
+        with pytest.raises(ApprovalConflictError) as err:
+            approve(new_guard())
+        assert (err.value.requested, err.value.remote) == ("approved", "denied")
+    assert server.posts == []
+
+
+def test_somebody_else_denied_while_we_were_sending(server, new_guard):
+    server.request_approval("call-1")
+
+    def step(message, request):
+        server.answer(("call-1", False))
+        return server.ok()  # Letta answers 200 here, whatever we asked for
+
+    server.script = [step]
+    guard = new_guard()
+    with pytest.raises(ApprovalConflictError):
+        approve(guard)
+    assert status_of(guard, "approval") == "CONFLICT"
+
+
+def test_first_answer_counts(server, new_guard):
+    server.request_approval("call-1")
+    server.answer(("call-1", False))
+    server.answer(("call-1", True))
+    with pytest.raises(ApprovalConflictError):
+        approve(new_guard())
+
+
+def test_same_decision_by_somebody_else_is_enough(server, new_guard):
+    server.request_approval("call-1")
+    server.answer(("call-1", True))
+    assert approve(new_guard()).status == "reconciled_remote"
+    assert server.posts == []
+
+
+@pytest.mark.parametrize("request_id", ["message-request", None])
+def test_lost_reply_to_an_approval(server, new_guard, request_id):
+    server.request_approval("call-1")
+
+    def step(message, request):
+        server.answer(("call-1", True), request_id=request_id)
+        return lost(message, request)
+
+    server.script = [step]
+    assert approve(new_guard()).status == "reconciled_remote"
+    assert len(server.posts) == 1
+
+
+@pytest.mark.parametrize("votes", [[("call-1", True), ("call-2", False)], [("call-1", True), ("call-2", None)]])
+def test_partly_approved_is_not_approved(server, new_guard, votes):
+    server.request_approval("call-1", "call-2")
+    server.add(message_type="approval_response_message", approval_request_id="message-request", approve=True,
+               approvals=[{"type": "approval" if a is not None else "tool", "tool_call_id": t, "approve": a} for t, a in votes])
+    with pytest.raises(ApprovalConflictError) as err:
+        approve(new_guard(), ids=("call-1", "call-2"))
+    assert err.value.remote == "other"
+
+
+def test_answer_to_another_request_is_ignored(server, new_guard):
+    server.request_approval("call-1")
+    server.answer(("call-9", False), request_id="message-other")
+    assert approve(new_guard()).status == "sent"
+
+
+def test_nothing_to_approve_and_no_trace_is_not_a_success(server, new_guard):
+    server.request_approval("call-1")
+    text = "Cannot process approval response: No tool call is currently awaiting approval. Please send a regular message."
+    server.script = [fails(400, text)]
+    guard = new_guard()
+    with pytest.raises(DeliveryUncertainError):
+        approve(guard)
+    assert status_of(guard, "approval") == "UNKNOWN"
+
+
+def test_wrong_tool_ids_raise_the_sdk_error(server, new_guard):
+    server.request_approval("call-1")
+    server.script = [fails(400, "Invalid tool call IDs")]
+    with pytest.raises(BadRequestError):
+        approve(new_guard())
+
+
+def test_unresolved_approvals(server):
+    server.request_approval("a", request_id="done")
+    server.answer(("a", True), request_id="done")
+    server.request_approval("b", "c", request_id="open", age=60)
+    found = find_unresolved_approvals(server.history, now=START)
+    assert [(p.approval_request_id, p.tool_call_ids, p.age_seconds) for p in found] == [("open", ("b", "c"), 60)]
+
+
+# --- small things ---------------------------------------------------------------------------------
+
+
+def test_otid_depends_on_agent_and_key():
+    assert deterministic_otid("a", "k") == deterministic_otid("a", "k")
+    assert len({deterministic_otid("a", "k"), deterministic_otid("a", "k2"), deterministic_otid("a2", "k")}) == 3
+    for args in (("", "k"), ("a", " ")):
+        with pytest.raises(ValueError):
+            deterministic_otid(*args)
+
+
+@pytest.mark.parametrize("options", [
+    {"max_attempts": 0}, {"max_scan": 0}, {"settle_seconds": 0}, {"poll_seconds": 0},
+    {"confirm_wait_seconds": -1}, {"backoff_seconds": -1},
+])
+def test_bad_settings(new_guard, options):
+    with pytest.raises(ValueError):
+        new_guard(**options)
+
+
+def test_bad_arguments(server, new_guard):
+    guard = new_guard()
+    server.request_approval("call-1", age=9000)
+    server.script = [blocked_by("message-request")]
+    bad_calls = [
+        lambda: guard.send_turn(AGENT, "k", "  "),
+        lambda: guard.send_turn(AGENT, "k", "hi", on_pending_approval="maybe"),
+        lambda: guard.submit_approval(AGENT, "", approve=True),
+        lambda: guard.submit_approval(AGENT, "x", approve="no"),
+        lambda: guard.send_turn(AGENT, "k", "hi", on_pending_approval="deny_stale", stale_after_seconds=0),
+    ]
+    bad_calls += [
+        lambda name=name: guard.send_turn(AGENT, "k", "hi", extra_create_kwargs={name: True})
+        for name in ("streaming", "background", "messages", "input")
+    ]
+    for call in bad_calls:
+        with pytest.raises(ValueError):
+            call()
+
+
+def test_command_line(server, new_guard, tmp_path):
+    guard = new_guard()
+    guard.send_turn(AGENT, "done", "Hello")
+    server.script = [lost]
+    with pytest.raises(DeliveryUncertainError):
+        guard.send_turn(AGENT, "open", "Hello")
+
+    def run(*args):
+        script = Path(letta_turn_guard.__file__)
+        return subprocess.run([sys.executable, str(script), *map(str, args)], capture_output=True, text=True)
+
+    assert {r["key"] for r in json.loads(run(guard.db_path).stdout)} == {"done", "open"}
+    assert [r["status"] for r in json.loads(run(guard.db_path, "--open").stdout)] == ["UNKNOWN"]
+    assert run(tmp_path / "typo.db").returncode == 2
+    assert not (tmp_path / "typo.db").exists()

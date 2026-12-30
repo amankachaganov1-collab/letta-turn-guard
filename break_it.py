@@ -1,177 +1,118 @@
-"""Mutation test harness for letta-turn-guard: every targeted break must fail pytest."""
+"""Break the guard on purpose, one line at a time. Every break must make the tests fail.
+
+    python break_it.py
+"""
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 TARGET = "letta_turn_guard.py"
 
-MUTATIONS: list[tuple[str, str, str]] = [
-    (
-        "disable_max_retries_zero",
-        "return with_options(max_retries=0)",
-        "return with_options(max_retries=2)",
-    ),
-    (
-        "otid_ignores_agent_id",
-        'f"{namespace}\\x00{agent_id}\\x00{key}".encode("utf-8")',
-        'f"{namespace}\\x00{key}".encode("utf-8")',
-    ),
-    (
-        "otid_ignores_key",
-        'f"{namespace}\\x00{agent_id}\\x00{key}".encode("utf-8")',
-        'f"{namespace}\\x00{agent_id}".encode("utf-8")',
-    ),
-    (
-        "skip_local_turn_replay",
-        'if row["status"] == "COMMITTED":\n                    return TurnResult(',
-        'if row["status"] == "NEVER":\n                    return TurnResult(',
-    ),
-    (
-        "skip_turn_payload_mismatch_check",
-        'if row["payload_hash"] != phash:\n                    raise PayloadMismatchError(',
-        'if False and row["payload_hash"] != phash:\n                    raise PayloadMismatchError(',
-    ),
-    (
-        "skip_approval_decision_flip_check",
-        'if bool(row["approve"]) != bool(approve) or row["payload_hash"] != phash:',
-        'if False and (bool(row["approve"]) != bool(approve) or row["payload_hash"] != phash):',
-    ),
-    (
-        "skip_crash_recovery_pre_check",
-        'if row is not None and int(row["attempts"]) > 0:\n            found_id = self._find_otid_on_server(agent_id, otid)',
-        'if False and row is not None and int(row["attempts"]) > 0:\n            found_id = self._find_otid_on_server(agent_id, otid)',
-    ),
-    (
-        "skip_post_5xx_otid_reconcile",
-        'if _is_retryable_transport_or_server_error(exc):\n                    found_id = self._find_otid_on_server(agent_id, otid)',
-        'if _is_retryable_transport_or_server_error(exc):\n                    found_id = None',
-    ),
-    (
-        "break_409_detection",
-        "return _error_status_code(exc) == 409",
-        "return _error_status_code(exc) == 418",
-    ),
-    (
-        "deny_fresh_approvals_mistakenly",
-        "if p.age_seconds is None or p.age_seconds < stale_after_seconds",
-        "if False and (p.age_seconds is None or p.age_seconds < stale_after_seconds)",
-    ),
-    (
-        "auto_approve_instead_of_deny_stale",
-        "approve=False,\n                tool_call_ids=item.tool_call_ids,",
-        "approve=True,\n                tool_call_ids=item.tool_call_ids,",
-    ),
-    (
-        "skip_on_pending_approval_fail_mode",
-        'if on_pending_approval == "fail":\n                        raise PendingApprovalError(agent_id, pending) from exc',
-        'if on_pending_approval == "never":\n                        raise PendingApprovalError(agent_id, pending) from exc',
-    ),
-    (
-        "break_unresolved_approval_filter",
-        'if mtype == "approval_response_message":',
-        'if mtype == "nonexistent_response":',
-    ),
-    (
-        "skip_parallel_tool_call_ids",
-        'tool_calls = _get_field(msg, "tool_calls")',
-        'tool_calls = None',
-    ),
-    (
-        "skip_single_tool_call_id",
-        'single = _get_field(msg, "tool_call")',
-        'single = None',
-    ),
-    (
-        "break_no_pending_approval_reconcile",
-        'if _is_no_pending_approval_error(exc):',
-        'if False and _is_no_pending_approval_error(exc):',
-    ),
-    (
-        "retry_deterministic_422",
-        "return code in (408, 429) or code >= 500",
-        "return code in (408, 422, 429) or code >= 500",
-    ),
-    (
-        "skip_backoff_sleep",
-        "if idx + 1 < self.max_attempts and self.backoff_seconds > 0:",
-        "if False and idx + 1 < self.max_attempts and self.backoff_seconds > 0:",
-    ),
-    (
-        "skip_otid_in_approval_message",
-        '"approve": bool(approve),\n            "otid": otid,\n        }',
-        '"approve": bool(approve),\n            "otid": None,\n        }',
-    ),
-    (
-        "skip_otid_in_user_message",
-        '"content": content,\n            "otid": otid,\n        }',
-        '"content": content,\n            "otid": None,\n        }',
-    ),
-    (
-        "allow_empty_agent_id",
-        "if not agent_id or not agent_id.strip():",
-        "if False and (not agent_id or not agent_id.strip()):",
-    ),
-    (
-        "allow_empty_content",
-        "if not isinstance(content, str) or not content.strip():",
-        "if False and (not isinstance(content, str) or not content.strip()):",
-    ),
-    (
-        "allow_zero_max_attempts",
-        "if max_attempts < 1:",
-        "if max_attempts < 0:",
-    ),
-    (
-        "allow_negative_stale_threshold",
-        "if stale_after_seconds < 0:\n            raise ValueError(\"stale_after_seconds must be >= 0\")\n\n        pending",
-        "if stale_after_seconds < -999:\n            raise ValueError(\"stale_after_seconds must be >= 0\")\n\n        pending",
-    ),
-    (
-        "break_active_run_409_check",
-        "if not pending:\n                        # Active run or other 409 conflict: fail closed without blind 409 storm.\n                        raise",
-        "if not pending:\n                        continue",
-    ),
-    (
-        "break_cli_committed_count",
-        '"turns_committed": sum(1 for t in turns if t["status"] == "COMMITTED"),',
-        '"turns_committed": 0,',
-    ),
+# (what breaks, text in the source, replacement)
+BREAKS: list[tuple[str, str, str]] = [
+    # sending twice
+    ("SDK retries stay on", "client.with_options(max_retries=0)", "client.with_options(max_retries=2)"),
+    ("a 5xx counts as a clear answer", "code == 408 or code >= 500", "code == 408"),
+    ("a 408 counts as a clear answer", "code == 408 or code >= 500", "code >= 500"),
+    ("a lost reply counts as not sent", '            return "not_sent"\n        cause = cause.__cause__\n    return "unknown"',
+     '            return "not_sent"\n        cause = cause.__cause__\n    return "not_sent"'),
+    ("no history check after a lost reply", "found = self._wait_for(lookup)", "found = None"),
+    ("one look instead of waiting", "waited >= self.confirm_wait_seconds:", "True:"),
+    ("an undecided turn is sent at once", 'if rec["status"] != PENDING:', "if False:"),
+    ("no settling time", "if waited < self.settle_seconds:", "if False:"),
+    ("a running agent does not stop a resend", "if not ok or not idle:", "if not ok:"),
+    ("an unreadable history does not stop a resend", "if not ok or not idle:", "if not idle:"),
+    ("unreadable runs count as idle", "        except Exception:\n            return False\n\n    # --- local record",
+     "        except Exception:\n            return True\n\n    # --- local record"),
+    ("history is read before the running check",
+     "            idle = self._agent_is_idle(agent_id)\n            ok, found = self._check(lookup)",
+     "            ok, found = self._check(lookup)\n            idle = self._agent_is_idle(agent_id)"),
+    ("two workers can claim one turn", "if won != 1:", "if False:"),
+    ("claim ignores the state it saw", "AND key = ? AND status = ? AND attempts = ?\",\n                (IN_FLIGHT, self._now(), kind, agent_id, key, seen[\"status\"], seen[\"attempts\"])",
+     "AND key = ?\",\n                (IN_FLIGHT, self._now(), kind, agent_id, key)"),
+    ("a late worker moves the starting point", "AND key = ? AND attempts = 0", "AND key = ?"),
+    ("the starting point is not stored", 'SET anchor = ? WHERE', "SET anchor = NULL AND ? WHERE"),
+    ("a failed read is an empty history", "        except Exception:\n            return False, None", "        except Exception:\n            return True, None"),
+    ("only part of a long history is read", "raise _HistoryTooLong(f\"more than {self.max_scan} messages after {anchor}\")", "return"),
+    ("a finished turn is sent again", 'if rec["status"] == COMMITTED:\n            return TurnResult(', "if False:\n            return TurnResult("),
+    ("a finished turn is not recorded", "status=COMMITTED, remote_message_id=done.found", "status=PENDING, remote_message_id=done.found"),
+    # requests that did not arrive
+    ("a refused connection is uncertain", '("ConnectError", "ConnectTimeout", "PoolTimeout")', '("ConnectTimeout", "PoolTimeout")'),
+    ("a rate limit is not retried", 'outcome == "not_sent" or _status_code(exc) == 429', 'outcome == "not_sent"'),
+    ("every refusal is retried", 'may_retry = outcome == "not_sent" or _status_code(exc) == 429', "may_retry = True"),
+    ("a refused turn stays undecided", "self._update(kind, agent_id, key, status=PENDING, last_error=error)", "self._update(kind, agent_id, key, status=UNKNOWN, last_error=error)"),
+    ("no backoff", "self.backoff_seconds * 2 ** (attempt - 1)", "0"),
+    ("a late error hides a saved turn",
+     '                    ok, found = self._check(lookup)\n                    if found is not None:\n                        return _Delivery("reconciled_remote", sent, None, found)\n                    if not ok:',
+     "                    ok, found = self._check(lookup)\n                    if not ok:"),
+    ("a refusal with an unreadable history is final", "                    if not ok:\n                        self._update", "                    if False:\n                        self._update"),
+    # identity
+    ("otid ignores the agent", 'f"{agent_id}\\x00{turn_key}"', 'f"{turn_key}"'),
+    ("otid ignores the key", 'f"{agent_id}\\x00{turn_key}"', 'f"{agent_id}"'),
+    ("otid is not sent", '"content": content, "otid": otid}', '"content": content}'),
+    ("other content under the same key is accepted", 'if rec["payload_hash"] != digest:', "if False:"),
+    ("role is not part of the content", '{"role": role, "content": content, "kwargs": hashed}', '{"content": content, "kwargs": hashed}'),
+    ("a longer timeout looks like other content", "if k not in TRANSPORT_KWARGS", "if k"),
+    ("streaming is let through", 'frozenset({"agent_id", "messages", "input", "streaming", "background"})', 'frozenset({"agent_id", "messages", "input", "background"})'),
+    ("a person can reopen a finished turn", '"AND status IN (?, ?)",\n                (PENDING, self._now(), agent_id, turn_key, IN_FLIGHT, UNKNOWN)', '"AND ? != ?",\n                (PENDING, self._now(), agent_id, turn_key, IN_FLIGHT, UNKNOWN)'),
+    # approvals
+    ("a different decision is reported as ours", "if done.found not in (None, wanted):", "if False:"),
+    ("no look before answering", "        remote = lookup()\n        if remote is not None:", "        remote = None\n        if remote is not None:"),
+    ("no look after answering", "                ok, remote = self._check(lookup)\n                done = _Delivery(", "                ok, remote = False, None\n                done = _Delivery("),
+    ("'nothing to approve' counts as success", "                if not _is_nothing_to_approve(exc):\n                    raise\n", "                if not _is_nothing_to_approve(exc):\n                    raise\n                return ApprovalResult(agent_id, approval_request_id, approve, \"sent\", 1)\n"),
+    ("answers by tool call id are missed", "in wanted | {approval_request_id}]", "in {approval_request_id}]"),
+    ("answers to other requests count", 'if _get(msg, "approval_request_id") != approval_request_id:', "if False:"),
+    ("partly approved counts as approved", "if votes == {True}:", "if True in votes:"),
+    ("a decision can be flipped", '{"approve": approve, "ids": sorted(ids)}', '{"ids": sorted(ids)}'),
+    ("an answered approval is sent again", 'if rec["status"] == COMMITTED:\n            return ApprovalResult(', "if False:\n            return ApprovalResult("),
+    ("the reason is dropped", 'message["reason"] = reason', "pass"),
+    # blocked turns
+    ("a fresh approval is denied", "item.age_seconds < stale_after_seconds:", "False:"),
+    ("an approval of unknown age is denied", "item is None or item.age_seconds is None or item.age_seconds < stale_after_seconds",
+     "item is None or (item.age_seconds or 1e9) < stale_after_seconds"),
+    ("stale requests are approved", "item.approval_request_id, approve=False,", "item.approval_request_id, approve=True,"),
+    ("denying is the default", 'on_pending_approval: Literal["fail", "deny_stale"] = "fail"', 'on_pending_approval: Literal["fail", "deny_stale"] = "deny_stale"'),
+    ("denials repeat without end", 'if on_pending_approval == "fail" or recovered:', 'if on_pending_approval == "fail" or len(recovered) > 5:'),
+    ("another request is denied than the named one", "return named or [", "return unresolved[:1] or ["),
+    ("a busy agent looks like an approval", '_status_code(exc) == 409 and "PENDING_APPROVAL" in _error_text(exc)', "_status_code(exc) == 409"),
+    ("only the first parallel tool call is seen", 'list(_get(msg, "tool_calls") or []) + [_get(msg, "tool_call")]', '[_get(msg, "tool_call")]'),
+    ("answered requests count as open", "if any(_decision_in(other, request_id, ids) for other in messages):", "if False:"),
+    # command line
+    ("--open shows everything", 'if r["status"] != COMMITTED]', "]"),
+    ("a typo creates an empty file", "if not Path(args.db).is_file():", "if False:"),
 ]
 
 
-def main() -> int:
+def try_break(item: tuple[str, str, str]) -> tuple[str, str]:
+    name, old, new = item
     source = (ROOT / TARGET).read_text(encoding="utf-8")
-    missed: list[str] = []
+    if source.count(old) < 1:
+        return name, "NOT FOUND"
+    with tempfile.TemporaryDirectory(prefix="break_") as tmp:
+        shutil.copy2(ROOT / "test_turn_guard.py", tmp)
+        (Path(tmp) / TARGET).write_text(source.replace(old, new, 1), encoding="utf-8")
+        command = [sys.executable, "-m", "pytest", "-q", "-x", "--tb=no", "-p", "no:cacheprovider"]
+        run = subprocess.run(command, cwd=tmp, capture_output=True, text=True, timeout=180)
+    # 1 means that tests ran and failed. Anything else is not a caught break.
+    return name, {0: "MISSED", 1: "caught"}.get(run.returncode, f"BAD RUN {run.returncode}")
 
-    for name, old, new in MUTATIONS:
-        if old not in source:
-            print(f"[ERROR] Mutation anchor not found: {name}")
-            return 2
-        with tempfile.TemporaryDirectory(prefix="ltg_mut_") as td:
-            work = Path(td)
-            shutil.copy2(ROOT / "test_turn_guard.py", work / "test_turn_guard.py")
-            (work / TARGET).write_text(source.replace(old, new, 1), encoding="utf-8")
-            proc = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-x", "--tb=no"],
-                cwd=work,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if proc.returncode == 0:
-                print(f"[MISSED] {name}", flush=True)
-                missed.append(name)
-            else:
-                print(f"[CAUGHT] {name}", flush=True)
 
-    print(f"\nSummary: {len(MUTATIONS)} breaks, {len(missed)} missed")
-    return 1 if missed else 0
+def main() -> int:
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
+        results = list(pool.map(try_break, BREAKS))
+    for name, verdict in results:
+        print(f"{verdict:9} {name}")
+    bad = [name for name, verdict in results if verdict != "caught"]
+    print(f"\n{len(results)} breaks, {len(results) - len(bad)} caught")
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

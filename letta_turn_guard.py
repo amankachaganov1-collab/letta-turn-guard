@@ -1,13 +1,12 @@
-"""letta-turn-guard: Idempotent turn outbox and orphaned-approval recovery for letta-client.
+"""letta-turn-guard: a lost reply must not become a second turn for a stateful Letta agent.
 
-Solves two production failure modes in letta-client 1.12.1:
-1. Blind retries (DEFAULT_MAX_RETRIES=2, _idempotency_header=None) on 5xx / timeout
-   after POST /v1/agents/{agent_id}/messages already committed on the server, causing
-   duplicate user turns and repeated stateful tool/memory mutations.
-2. Blind retries on HTTP 409 Conflict (PENDING_APPROVAL) when an earlier client crashed
-   before responding to an approval_request_message, leaving the agent permanently blocked.
+The blocking call `client.agents.messages.create(...)` in letta-client 1.12.1 repeats the POST up to
+two more times after a timeout, a 5xx or a 409, and sends no idempotency key. This module turns those
+retries off, writes every turn to a local SQLite file before it leaves, and after a lost reply looks
+in the agent's history before it does anything else. If the history cannot settle the question, it
+says so and does not send again.
 
-Zero runtime dependencies (Python 3.11+ stdlib + SQLite WAL). Duck-typed for letta_client.Letta.
+Standard library only (Python 3.11+). Works with a synchronous `letta_client.Letta`.
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -24,40 +24,57 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Sequence
 
+PENDING = "PENDING"  # written down, or known not to have arrived: may be sent
+IN_FLIGHT = "IN_FLIGHT"  # a request left and nobody has recorded its outcome
+UNKNOWN = "UNKNOWN"  # the outcome could not be established
+COMMITTED = "COMMITTED"  # the server has it
+CONFLICT = "CONFLICT"  # the server holds a different approval decision
+
+# These change what the call returns or how it runs, and the guard cannot follow them.
+FORBIDDEN_KWARGS = frozenset({"agent_id", "messages", "input", "streaming", "background"})
+# These do not change what the agent is asked to do.
+TRANSPORT_KWARGS = frozenset({"timeout", "extra_headers"})
+
 
 class TurnGuardError(Exception):
     """Base exception for letta-turn-guard."""
 
 
 class PayloadMismatchError(TurnGuardError):
-    """Raised when a turn_key or approval_request_id is reused with different parameters."""
+    """A turn_key or approval_request_id was reused with different content."""
 
 
 class PendingApprovalError(TurnGuardError):
-    """Raised (fail-closed) when an agent is blocked on an unresolved tool approval request."""
+    """The agent refuses new turns until a tool approval request is answered."""
 
-    def __init__(
-        self,
-        agent_id: str,
-        pending: list["PendingApproval"],
-        message: str | None = None,
-    ) -> None:
+    def __init__(self, agent_id: str, pending: Sequence["PendingApproval"], message: str | None = None) -> None:
         self.agent_id = agent_id
-        self.pending = pending
-        ids = ", ".join(p.approval_request_id for p in pending) or "unknown"
-        super().__init__(
-            message
-            or f"Agent {agent_id} is blocked on unresolved approval request(s): {ids}"
-        )
+        self.pending = list(pending)
+        ids = ", ".join(p.approval_request_id for p in self.pending) or "unknown"
+        super().__init__(message or f"Agent {agent_id} is waiting for an answer to approval request(s): {ids}")
 
 
 class DeliveryUncertainError(TurnGuardError):
-    """Raised when retries are exhausted without confirming delivery on the server."""
+    """It is not known whether the server has the message. Nothing more was sent."""
+
+    def __init__(self, message: str, *, retry_after_seconds: float | None = None) -> None:
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__(message)
+
+
+class ApprovalConflictError(TurnGuardError):
+    """The approval request already has a different answer on the server."""
+
+    def __init__(self, approval_request_id: str, requested: str, remote: str) -> None:
+        self.approval_request_id = approval_request_id
+        self.requested = requested
+        self.remote = remote
+        super().__init__(f"Approval {approval_request_id}: asked for {requested!r}, the server already has {remote!r}")
 
 
 @dataclass(frozen=True)
 class PendingApproval:
-    """An unresolved approval_request_message discovered in agent history."""
+    """An approval request without an answer."""
 
     approval_request_id: str
     tool_call_ids: tuple[str, ...]
@@ -67,8 +84,6 @@ class PendingApproval:
 
 @dataclass(frozen=True)
 class TurnResult:
-    """Outcome of an idempotent turn submission."""
-
     agent_id: str
     turn_key: str
     otid: str
@@ -81,306 +96,252 @@ class TurnResult:
 
 @dataclass(frozen=True)
 class ApprovalResult:
-    """Outcome of an idempotent approval submission."""
-
     agent_id: str
     approval_request_id: str
     approve: bool
-    otid: str
     status: Literal["sent", "replayed_local", "reconciled_remote"]
     attempts: int
     response: Any = None
 
 
-def deterministic_otid(namespace: str, agent_id: str, key: str) -> str:
-    """Build a stable Offline Threading ID (otid) from (namespace, agent_id, key)."""
+@dataclass(frozen=True)
+class _Delivery:
+    status: Literal["sent", "reconciled_remote"]
+    attempts: int
+    response: Any
+    found: str | None
+
+
+class _HistoryTooLong(TurnGuardError):
+    pass
+
+
+def deterministic_otid(agent_id: str, turn_key: str) -> str:
+    """The same (agent_id, turn_key) always gives the same offline threading id."""
     if not agent_id or not agent_id.strip():
         raise ValueError("agent_id must be non-empty")
-    if not key or not key.strip():
-        raise ValueError("key must be non-empty")
-    digest = hashlib.sha256(
-        f"{namespace}\x00{agent_id}\x00{key}".encode("utf-8")
-    ).hexdigest()[:32]
-    return f"ltg-{namespace}-{digest}"
+    if not turn_key or not turn_key.strip():
+        raise ValueError("turn_key must be non-empty")
+    return "ltg-" + hashlib.sha256(f"{agent_id}\x00{turn_key}".encode()).hexdigest()[:32]
 
 
-def _payload_digest(payload: dict[str, Any]) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+def _digest(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _parse_iso_datetime(value: Any) -> datetime | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc)
+def _get(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _parse_time(value: Any) -> datetime | None:
     if isinstance(value, str):
-        text = value.strip()
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
         try:
-            parsed = datetime.fromisoformat(text)
+            value = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
         except ValueError:
             return None
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
-    return None
+    if not isinstance(value, datetime):
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def _get_field(obj: Any, name: str, default: Any = None) -> Any:
-    if isinstance(obj, dict):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
+# --- approvals in the history ---------------------------------------------------------------------
 
 
-def _extract_tool_call_ids(msg: Any) -> tuple[str, ...]:
-    ids: list[str] = []
-    tool_calls = _get_field(msg, "tool_calls")
-    if isinstance(tool_calls, (list, tuple)):
-        for tc in tool_calls:
-            tcid = _get_field(tc, "tool_call_id")
-            if isinstance(tcid, str) and tcid and tcid not in ids:
-                ids.append(tcid)
-    single = _get_field(msg, "tool_call")
-    if single is not None:
-        tcid = _get_field(single, "tool_call_id")
-        if isinstance(tcid, str) and tcid and tcid not in ids:
-            ids.append(tcid)
-    return tuple(ids)
+def _tool_call_ids(msg: Any) -> tuple[str, ...]:
+    calls = list(_get(msg, "tool_calls") or []) + [_get(msg, "tool_call")]
+    ids = [_get(c, "tool_call_id") for c in calls if c is not None]
+    return tuple(dict.fromkeys(i for i in ids if isinstance(i, str) and i))
 
 
-def find_unresolved_approvals(
-    messages: Sequence[Any],
-    *,
-    now: datetime | None = None,
-) -> list[PendingApproval]:
-    """Identify approval_request_message entries without a matching approval_response_message."""
-    ref_now = now or datetime.now(timezone.utc)
-    resolved_request_ids: set[str] = set()
-    resolved_tool_call_ids: set[str] = set()
+def _decision_in(msg: Any, approval_request_id: str, tool_call_ids: Sequence[str]) -> str | None:
+    """What this message answers to the request: 'approved', 'denied', 'other', or None if it is not an answer."""
+    if _get(msg, "message_type") != "approval_response_message":
+        return None
+    items = list(_get(msg, "approvals") or [])
+    wanted = set(tool_call_ids)
+    if _get(msg, "approval_request_id") != approval_request_id:
+        # Newer clients may answer by tool call id only.
+        items = [i for i in items if _get(i, "tool_call_id") in wanted | {approval_request_id}]
+        if not items:
+            return None
+    # An item without `approve` is a tool result that a client produced on its own side.
+    votes = {_get(i, "approve") for i in items} if items else {_get(msg, "approve")}
+    if votes == {True}:
+        return "approved"
+    if votes == {False}:
+        return "denied"
+    return "other"
 
+
+def find_unresolved_approvals(messages: Sequence[Any], *, now: datetime | None = None) -> list[PendingApproval]:
+    """Approval requests in `messages` that no message in `messages` answers."""
+    now = now or datetime.now(timezone.utc)
+    unresolved = []
     for msg in messages:
-        mtype = _get_field(msg, "message_type")
-        if mtype == "approval_response_message":
-            req_id = _get_field(msg, "approval_request_id")
-            if isinstance(req_id, str) and req_id:
-                resolved_request_ids.add(req_id)
-            approvals = _get_field(msg, "approvals")
-            if isinstance(approvals, (list, tuple)):
-                for item in approvals:
-                    tcid = _get_field(item, "tool_call_id")
-                    if isinstance(tcid, str) and tcid:
-                        resolved_tool_call_ids.add(tcid)
-
-    unresolved: list[PendingApproval] = []
-    for msg in messages:
-        if _get_field(msg, "message_type") != "approval_request_message":
+        request_id = _get(msg, "id")
+        if _get(msg, "message_type") != "approval_request_message" or not request_id:
             continue
-        msg_id = _get_field(msg, "id")
-        if not isinstance(msg_id, str) or not msg_id:
+        ids = _tool_call_ids(msg)
+        if any(_decision_in(other, request_id, ids) for other in messages):
             continue
-        if msg_id in resolved_request_ids:
-            continue
-        tc_ids = _extract_tool_call_ids(msg)
-        if tc_ids and all(tcid in resolved_tool_call_ids for tcid in tc_ids):
-            continue
-        created_at = _parse_iso_datetime(_get_field(msg, "date"))
-        age_seconds = (
-            max(0.0, (ref_now - created_at).total_seconds())
-            if created_at is not None
-            else None
-        )
-        unresolved.append(
-            PendingApproval(
-                approval_request_id=msg_id,
-                tool_call_ids=tc_ids,
-                created_at=created_at,
-                age_seconds=age_seconds,
-            )
-        )
+        created = _parse_time(_get(msg, "date"))
+        age = (now - created).total_seconds() if created else None
+        unresolved.append(PendingApproval(request_id, ids, created, age))
     return unresolved
 
 
-def _error_status_code(exc: BaseException) -> int | None:
-    status = getattr(exc, "status_code", None)
-    if isinstance(status, int):
-        return status
-    resp = getattr(exc, "response", None)
-    if resp is not None:
-        code = getattr(resp, "status_code", None)
-        if isinstance(code, int):
-            return code
-    return None
+# --- errors ---------------------------------------------------------------------------------------
+
+
+def _status_code(exc: BaseException) -> int | None:
+    code = getattr(exc, "status_code", None)
+    return code if isinstance(code, int) else None
 
 
 def _error_text(exc: BaseException) -> str:
-    parts = [str(exc)]
-    body = getattr(exc, "body", None)
-    if body is not None:
-        parts.append(str(body))
-    return " ".join(parts).lower()
+    return f"{exc} {getattr(exc, 'body', '')}"
 
 
-def _is_conflict_error(exc: BaseException) -> bool:
-    return _error_status_code(exc) == 409
-
-
-def _is_no_pending_approval_error(exc: BaseException) -> bool:
-    code = _error_status_code(exc)
-    if code not in (400, 404, 409, 422):
-        return False
-    text = _error_text(exc)
-    return (
-        "no tool call is currently awaiting approval" in text
-        or "no pending approval" in text
-        or "not awaiting approval" in text
-    )
-
-
-def _is_retryable_transport_or_server_error(exc: BaseException) -> bool:
-    code = _error_status_code(exc)
+def _outcome(exc: BaseException) -> Literal["not_sent", "answered", "unknown"]:
+    """What an exception says about the request that raised it."""
+    code = _status_code(exc)
     if code is not None:
-        return code in (408, 429) or code >= 500
-    name = type(exc).__name__.lower()
-    if any(
-        tok in name
-        for tok in ("timeout", "connection", "network", "transport", "remoteprotocol")
-    ):
-        return True
-    return isinstance(exc, (TimeoutError, ConnectionError))
+        # A 5xx or 408 can come from a proxy while the agent is still working.
+        return "unknown" if code == 408 or code >= 500 else "answered"
+    cause: BaseException | None = exc
+    while cause is not None:
+        if type(cause).__name__ in ("ConnectError", "ConnectTimeout", "PoolTimeout"):
+            return "not_sent"
+        cause = cause.__cause__
+    return "unknown"
 
 
-def _disable_sdk_retries(client: Any) -> Any:
-    """Force max_retries=0 on letta-client so Stainless cannot blind-retry POSTs."""
-    with_options = getattr(client, "with_options", None)
-    if callable(with_options):
-        return with_options(max_retries=0)
-    return client
+def _is_pending_approval(exc: BaseException) -> bool:
+    return _status_code(exc) == 409 and "PENDING_APPROVAL" in _error_text(exc)
 
 
-def _fetch_recent_messages(client: Any, agent_id: str, limit: int) -> list[Any]:
-    page = client.agents.messages.list(agent_id=agent_id, order="desc", limit=limit)
-    items = getattr(page, "items", None)
-    if items is not None:
-        return list(items)
-    if isinstance(page, list):
-        return page
-    return list(page)
+def _pending_request_id(exc: BaseException) -> str | None:
+    match = re.search(r"['\"]pending_request_id['\"]\s*:\s*['\"]([^'\"]+)['\"]", _error_text(exc))
+    return match.group(1) if match else None
+
+
+def _is_nothing_to_approve(exc: BaseException) -> bool:
+    return "no tool call is currently awaiting approval" in _error_text(exc).lower()
+
+
+# --- the guard ------------------------------------------------------------------------------------
 
 
 class TurnGuard:
-    """SQLite WAL outbox + otid reconciler + orphaned-approval guard for letta-client."""
+    """Sends turns and approval answers, and keeps a local record of what left and what is known to have arrived.
+
+    settle_seconds: how long an unanswered request may still be running on the server. Before that, a missing
+        message proves nothing: the server writes the user message only when the first step ends. Keep it
+        longer than your client timeout and your slowest first step.
+    confirm_wait_seconds: how long one call keeps looking in the history after a lost reply.
+    """
 
     def __init__(
         self,
         client: Any,
         db_path: str | Path,
         *,
+        settle_seconds: float = 900.0,
+        confirm_wait_seconds: float = 30.0,
+        poll_seconds: float = 2.0,
         max_attempts: int = 3,
-        reconcile_limit: int = 50,
-        backoff_seconds: float = 0.0,
+        backoff_seconds: float = 0.5,
+        max_scan: int = 2000,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], datetime] | None = None,
     ) -> None:
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be >= 1")
-        if reconcile_limit < 1:
-            raise ValueError("reconcile_limit must be >= 1")
-        if backoff_seconds < 0:
-            raise ValueError("backoff_seconds must be >= 0")
-
-        self._raw_client = client
-        self._client = _disable_sdk_retries(client)
+        if max_attempts < 1 or max_scan < 1:
+            raise ValueError("max_attempts and max_scan must be >= 1")
+        if settle_seconds <= 0 or poll_seconds <= 0:
+            raise ValueError("settle_seconds and poll_seconds must be > 0")
+        if confirm_wait_seconds < 0 or backoff_seconds < 0:
+            raise ValueError("confirm_wait_seconds and backoff_seconds must be >= 0")
+        self._reader = client
+        self._writer = client.with_options(max_retries=0)
         self.db_path = Path(db_path)
+        self.settle_seconds = settle_seconds
+        self.confirm_wait_seconds = confirm_wait_seconds
+        self.poll_seconds = poll_seconds
         self.max_attempts = max_attempts
-        self.reconcile_limit = reconcile_limit
         self.backoff_seconds = backoff_seconds
+        self.max_scan = max_scan
         self._sleep = sleep_fn
         self._clock = clock_fn or (lambda: datetime.now(timezone.utc))
-        self._init_db()
-
-    @contextlib.contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=FULL")
-            conn.row_factory = sqlite3.Row
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-    def _init_db(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS turn_outbox (
-                    agent_id TEXT NOT NULL,
-                    turn_key TEXT NOT NULL,
-                    otid TEXT NOT NULL UNIQUE,
-                    payload_hash TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    remote_message_id TEXT,
-                    last_error TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (agent_id, turn_key)
-                );
-
-                CREATE TABLE IF NOT EXISTS approval_outbox (
-                    agent_id TEXT NOT NULL,
-                    approval_request_id TEXT NOT NULL,
-                    approve INTEGER NOT NULL,
-                    otid TEXT NOT NULL UNIQUE,
-                    payload_hash TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    last_error TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (agent_id, approval_request_id)
-                );
-                """
+        with _connect(self.db_path) as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS outbox (
+                    kind TEXT NOT NULL, agent_id TEXT NOT NULL, key TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    anchor TEXT, remote_message_id TEXT, last_error TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY (kind, agent_id, key))"""
             )
 
-    def _now_iso(self) -> str:
-        return self._clock().isoformat()
+    # --- public API -------------------------------------------------------------------------------
 
-    def _find_otid_on_server(self, agent_id: str, otid: str) -> str | None:
-        messages = _fetch_recent_messages(self._client, agent_id, self.reconcile_limit)
-        for msg in messages:
-            if _get_field(msg, "otid") == otid:
-                mid = _get_field(msg, "id")
-                return str(mid) if mid is not None else otid
-        return None
+    def send_turn(
+        self,
+        agent_id: str,
+        turn_key: str,
+        content: str,
+        *,
+        role: Literal["user", "system"] = "user",
+        on_pending_approval: Literal["fail", "deny_stale"] = "fail",
+        stale_after_seconds: float = 3600.0,
+        deny_reason: str = "Denied automatically: nobody answered this approval request in time",
+        extra_create_kwargs: dict[str, Any] | None = None,
+    ) -> TurnResult:
+        """Send one turn. The same turn_key never starts a second turn while the first may still exist."""
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("content must be a non-empty string")
+        if on_pending_approval not in ("fail", "deny_stale"):
+            raise ValueError("on_pending_approval must be 'fail' or 'deny_stale'")
+        kwargs = dict(extra_create_kwargs or {})
+        if FORBIDDEN_KWARGS & kwargs.keys():
+            raise ValueError(f"not supported in extra_create_kwargs: {sorted(FORBIDDEN_KWARGS & kwargs.keys())}")
 
-    def _find_approval_on_server(
-        self, agent_id: str, approval_request_id: str, otid: str
-    ) -> bool:
-        messages = _fetch_recent_messages(self._client, agent_id, self.reconcile_limit)
-        for msg in messages:
-            if _get_field(msg, "otid") == otid:
-                return True
-            if (
-                _get_field(msg, "message_type") == "approval_response_message"
-                and _get_field(msg, "approval_request_id") == approval_request_id
-            ):
-                return True
-        return False
+        otid = deterministic_otid(agent_id, turn_key)
+        hashed = {k: v for k, v in kwargs.items() if k not in TRANSPORT_KWARGS}
+        rec = self._register("turn", agent_id, turn_key, {"role": role, "content": content, "kwargs": hashed})
+        if rec["status"] == COMMITTED:
+            return TurnResult(agent_id, turn_key, otid, "replayed_local", rec["attempts"],
+                              remote_message_id=rec["remote_message_id"])
+        if rec["attempts"] == 0:
+            self._set_anchor(agent_id, turn_key, self._newest_message_id(agent_id))
 
-    def inspect_pending_approvals(self, agent_id: str) -> list[PendingApproval]:
-        """Return unresolved approval_request_message entries from the agent's recent history."""
-        messages = _fetch_recent_messages(self._client, agent_id, self.reconcile_limit)
-        return find_unresolved_approvals(messages, now=self._clock())
+        def send() -> Any:
+            message = {"role": role, "content": content, "otid": otid}
+            return self._writer.agents.messages.create(agent_id=agent_id, messages=[message], **kwargs)
+
+        def lookup() -> str | None:
+            anchor = self._load("turn", agent_id, turn_key)["anchor"]
+            for msg in self._messages_after(agent_id, anchor):
+                if _get(msg, "otid") == otid:
+                    return str(_get(msg, "id"))
+            return None
+
+        recovered: list[str] = []
+        while True:
+            try:
+                done = self._deliver("turn", agent_id, turn_key, send, lookup)
+                break
+            except Exception as exc:
+                if not _is_pending_approval(exc):
+                    raise
+                blocking = self._blocking_approvals(agent_id, _pending_request_id(exc))
+                if on_pending_approval == "fail" or recovered:
+                    raise PendingApprovalError(agent_id, blocking) from exc
+                denied = self._deny_if_stale(agent_id, blocking, stale_after_seconds, deny_reason)
+                recovered.append(denied.approval_request_id)
+
+        self._update("turn", agent_id, turn_key, status=COMMITTED, remote_message_id=done.found, last_error=None)
+        return TurnResult(agent_id, turn_key, otid, done.status, done.attempts, tuple(recovered), done.response, done.found)
 
     def submit_approval(
         self,
@@ -391,465 +352,288 @@ class TurnGuard:
         tool_call_ids: Sequence[str] = (),
         reason: str | None = None,
     ) -> ApprovalResult:
-        """Submit a tool approval/denial decision at most once with deterministic otid."""
+        """Answer an approval request. Reports success only for the decision that the server really holds."""
         if not approval_request_id or not approval_request_id.strip():
             raise ValueError("approval_request_id must be non-empty")
+        if not isinstance(approve, bool):
+            raise ValueError("approve must be True or False")
+        ids = tuple(dict.fromkeys(tool_call_ids))
+        wanted = "approved" if approve else "denied"
+        rec = self._register("approval", agent_id, approval_request_id, {"approve": approve, "ids": sorted(ids)})
+        if rec["status"] == COMMITTED:
+            return ApprovalResult(agent_id, approval_request_id, approve, "replayed_local", rec["attempts"])
 
-        otid = deterministic_otid("apr", agent_id, approval_request_id)
-        sorted_tc_ids = tuple(dict.fromkeys(tool_call_ids))
-        approval_msg: dict[str, Any] = {
-            "type": "approval",
-            "approval_request_id": approval_request_id,
-            "approve": bool(approve),
-            "otid": otid,
-        }
+        message: dict[str, Any] = {"type": "approval", "approval_request_id": approval_request_id, "approve": approve}
         if reason is not None:
-            approval_msg["reason"] = reason
-        if sorted_tc_ids:
-            approval_msg["approvals"] = [
-                {
-                    "type": "approval",
-                    "tool_call_id": tcid,
-                    "approve": bool(approve),
-                    **({"reason": reason} if reason is not None else {}),
-                }
-                for tcid in sorted_tc_ids
-            ]
+            message["reason"] = reason
+        if ids:
+            extra = {} if reason is None else {"reason": reason}
+            message["approvals"] = [{"type": "approval", "tool_call_id": i, "approve": approve, **extra} for i in ids]
 
-        phash = _payload_digest(
-            {
-                "approval_request_id": approval_request_id,
-                "approve": bool(approve),
-                "tool_call_ids": list(sorted_tc_ids),
-                "reason": reason,
-            }
-        )
-        now_iso = self._now_iso()
+        def send() -> Any:
+            return self._writer.agents.messages.create(agent_id=agent_id, messages=[message])
 
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT approve, payload_hash, status, attempts FROM approval_outbox "
-                "WHERE agent_id = ? AND approval_request_id = ?",
-                (agent_id, approval_request_id),
-            ).fetchone()
-            if row is not None:
-                if bool(row["approve"]) != bool(approve) or row["payload_hash"] != phash:
-                    raise PayloadMismatchError(
-                        f"Conflicting approval decision for {approval_request_id}: "
-                        f"stored approve={bool(row['approve'])}, requested approve={bool(approve)}"
-                    )
-                if row["status"] == "COMMITTED":
-                    return ApprovalResult(
-                        agent_id=agent_id,
-                        approval_request_id=approval_request_id,
-                        approve=bool(approve),
-                        otid=otid,
-                        status="replayed_local",
-                        attempts=int(row["attempts"]),
-                    )
-            else:
-                conn.execute(
-                    "INSERT INTO approval_outbox "
-                    "(agent_id, approval_request_id, approve, otid, payload_hash, status, attempts, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, ?)",
-                    (
-                        agent_id,
-                        approval_request_id,
-                        1 if approve else 0,
-                        otid,
-                        phash,
-                        now_iso,
-                        now_iso,
-                    ),
-                )
+        def lookup() -> str | None:
+            # Oldest first: the first answer is the one that counted.
+            for msg in self._messages_after(agent_id, approval_request_id):
+                decision = _decision_in(msg, approval_request_id, ids)
+                if decision:
+                    return decision
+            return None
 
-        # Before sending on a resumed PENDING row, reconcile against server history first.
-        if row is not None and int(row["attempts"]) > 0:
-            if self._find_approval_on_server(agent_id, approval_request_id, otid):
-                self._mark_approval_committed(agent_id, approval_request_id, int(row["attempts"]))
-                return ApprovalResult(
-                    agent_id=agent_id,
-                    approval_request_id=approval_request_id,
-                    approve=bool(approve),
-                    otid=otid,
-                    status="reconciled_remote",
-                    attempts=int(row["attempts"]),
-                )
-
-        attempts = int(row["attempts"]) if row is not None else 0
-        last_exc: BaseException | None = None
-
-        for idx in range(self.max_attempts):
-            attempts += 1
-            self._record_approval_attempt(agent_id, approval_request_id, attempts)
+        # Letta answers 200 to an approval that somebody else has already settled, whatever they decided,
+        # and starts one more run. So look before sending, and look again after.
+        remote = lookup()
+        if remote is not None:
+            done = _Delivery("reconciled_remote", rec["attempts"], None, remote)
+        else:
             try:
-                resp = self._client.agents.messages.create(
-                    agent_id=agent_id,
-                    messages=[approval_msg],
-                )
-                self._mark_approval_committed(agent_id, approval_request_id, attempts)
-                return ApprovalResult(
-                    agent_id=agent_id,
-                    approval_request_id=approval_request_id,
-                    approve=bool(approve),
-                    otid=otid,
-                    status="sent",
-                    attempts=attempts,
-                    response=resp,
-                )
+                done = self._deliver("approval", agent_id, approval_request_id, send, lookup)
             except Exception as exc:
-                last_exc = exc
-                self._record_approval_error(agent_id, approval_request_id, str(exc))
-
-                if _is_no_pending_approval_error(exc):
-                    # Verify whether our approval (or another client) already resolved it.
-                    if self._find_approval_on_server(agent_id, approval_request_id, otid):
-                        self._mark_approval_committed(agent_id, approval_request_id, attempts)
-                        return ApprovalResult(
-                            agent_id=agent_id,
-                            approval_request_id=approval_request_id,
-                            approve=bool(approve),
-                            otid=otid,
-                            status="reconciled_remote",
-                            attempts=attempts,
-                        )
-                    pending = self.inspect_pending_approvals(agent_id)
-                    if all(p.approval_request_id != approval_request_id for p in pending):
-                        self._mark_approval_committed(agent_id, approval_request_id, attempts)
-                        return ApprovalResult(
-                            agent_id=agent_id,
-                            approval_request_id=approval_request_id,
-                            approve=bool(approve),
-                            otid=otid,
-                            status="reconciled_remote",
-                            attempts=attempts,
-                        )
+                if not _is_nothing_to_approve(exc):
                     raise
+                self._update("approval", agent_id, approval_request_id, status=UNKNOWN, last_error=str(exc))
+                raise DeliveryUncertainError(
+                    f"Letta says that nothing is waiting for approval, and the history has no answer to "
+                    f"{approval_request_id}. Not reported as {wanted}."
+                ) from exc
+            if done.found is None:
+                ok, remote = self._check(lookup)
+                done = _Delivery(done.status, done.attempts, done.response, remote if ok else None)
 
-                if _is_retryable_transport_or_server_error(exc):
-                    if self._find_approval_on_server(agent_id, approval_request_id, otid):
-                        self._mark_approval_committed(agent_id, approval_request_id, attempts)
-                        return ApprovalResult(
-                            agent_id=agent_id,
-                            approval_request_id=approval_request_id,
-                            approve=bool(approve),
-                            otid=otid,
-                            status="reconciled_remote",
-                            attempts=attempts,
-                        )
-                    if idx + 1 < self.max_attempts and self.backoff_seconds > 0:
-                        self._sleep(self.backoff_seconds * (2**idx))
-                    continue
+        if done.found not in (None, wanted):
+            self._update("approval", agent_id, approval_request_id, status=CONFLICT, last_error=f"server: {done.found}")
+            raise ApprovalConflictError(approval_request_id, wanted, done.found)
+        self._update("approval", agent_id, approval_request_id, status=COMMITTED, last_error=None)
+        return ApprovalResult(agent_id, approval_request_id, approve, done.status, done.attempts, done.response)
 
-                raise
+    def inspect_pending_approvals(self, agent_id: str) -> list[PendingApproval]:
+        """Unanswered approval requests among the newest 100 messages, newest first."""
+        return find_unresolved_approvals(self._newest_messages(agent_id, 100), now=self._clock())
 
-        raise DeliveryUncertainError(
-            f"Approval {approval_request_id} for {agent_id} failed after {attempts} attempt(s): {last_exc}"
-        ) from last_exc
+    def mark_not_delivered(self, agent_id: str, turn_key: str) -> None:
+        """A person has checked that the agent never got this turn. The next send_turn may send it."""
+        with _connect(self.db_path) as conn:
+            changed = conn.execute(
+                "UPDATE outbox SET status = ?, updated_at = ? WHERE kind = 'turn' AND agent_id = ? AND key = ? "
+                "AND status IN (?, ?)",
+                (PENDING, self._now(), agent_id, turn_key, IN_FLIGHT, UNKNOWN),
+            ).rowcount
+        if changed != 1:
+            raise TurnGuardError(f"No undecided turn {turn_key!r} for {agent_id}")
 
-    def recover_pending_approvals(
-        self,
-        agent_id: str,
-        *,
-        stale_after_seconds: float,
-        deny_reason: str = "Auto-denied stale orphaned approval after client disconnect",
-    ) -> list[ApprovalResult]:
-        """Deny only unresolved approvals strictly older than stale_after_seconds."""
-        if stale_after_seconds < 0:
-            raise ValueError("stale_after_seconds must be >= 0")
+    # --- delivery ---------------------------------------------------------------------------------
 
-        pending = self.inspect_pending_approvals(agent_id)
-        if not pending:
-            return []
-
-        fresh = [
-            p
-            for p in pending
-            if p.age_seconds is None or p.age_seconds < stale_after_seconds
-        ]
-        if fresh:
-            raise PendingApprovalError(
-                agent_id,
-                fresh,
-                message=(
-                    f"Agent {agent_id} has non-stale pending approval(s) "
-                    f"(threshold={stale_after_seconds}s): "
-                    + ", ".join(p.approval_request_id for p in fresh)
-                ),
-            )
-
-        results: list[ApprovalResult] = []
-        for item in pending:
-            res = self.submit_approval(
-                agent_id,
-                item.approval_request_id,
-                approve=False,
-                tool_call_ids=item.tool_call_ids,
-                reason=deny_reason,
-            )
-            results.append(res)
-        return results
-
-    def send_turn(
-        self,
-        agent_id: str,
-        turn_key: str,
-        content: str,
-        *,
-        role: Literal["user", "system"] = "user",
-        on_pending_approval: Literal["fail", "deny_stale"] = "fail",
-        stale_after_seconds: float = 300.0,
-        deny_reason: str = "Auto-denied stale orphaned approval after client disconnect",
-        extra_create_kwargs: dict[str, Any] | None = None,
-    ) -> TurnResult:
-        """Send a user turn at most once using deterministic otid + history reconciliation."""
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("content must be a non-empty string")
-        if on_pending_approval not in ("fail", "deny_stale"):
-            raise ValueError("on_pending_approval must be 'fail' or 'deny_stale'")
-        if stale_after_seconds < 0:
-            raise ValueError("stale_after_seconds must be >= 0")
-
-        otid = deterministic_otid("turn", agent_id, turn_key)
-        kwargs = dict(extra_create_kwargs or {})
-        kwargs.pop("messages", None)
-        kwargs.pop("input", None)
-        phash = _payload_digest({"role": role, "content": content, "kwargs": kwargs})
-        now_iso = self._now_iso()
-
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT payload_hash, status, attempts, remote_message_id FROM turn_outbox "
-                "WHERE agent_id = ? AND turn_key = ?",
-                (agent_id, turn_key),
-            ).fetchone()
-            if row is not None:
-                if row["payload_hash"] != phash:
-                    raise PayloadMismatchError(
-                        f"turn_key {turn_key!r} for {agent_id} already exists with different payload"
-                    )
-                if row["status"] == "COMMITTED":
-                    return TurnResult(
-                        agent_id=agent_id,
-                        turn_key=turn_key,
-                        otid=otid,
-                        status="replayed_local",
-                        attempts=int(row["attempts"]),
-                        remote_message_id=row["remote_message_id"],
-                    )
-            else:
-                conn.execute(
-                    "INSERT INTO turn_outbox "
-                    "(agent_id, turn_key, otid, payload_hash, status, attempts, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, 'PENDING', 0, ?, ?)",
-                    (agent_id, turn_key, otid, phash, now_iso, now_iso),
+    def _deliver(
+        self, kind: str, agent_id: str, key: str, send: Callable[[], Any], lookup: Callable[[], str | None]
+    ) -> _Delivery:
+        rec = self._load(kind, agent_id, key)
+        if rec["status"] != PENDING:
+            # Ask about running work first. Asked the other way round, a run could finish in between.
+            idle = self._agent_is_idle(agent_id)
+            ok, found = self._check(lookup)
+            if found is not None:
+                return _Delivery("reconciled_remote", rec["attempts"], None, found)
+            waited = (self._clock() - _parse_time(rec["updated_at"])).total_seconds()
+            if waited < self.settle_seconds:
+                raise DeliveryUncertainError(
+                    f"{kind} {key!r} was sent {waited:.0f}s ago and is not in the history yet. Not sending again.",
+                    retry_after_seconds=self.settle_seconds - waited,
+                )
+            if not ok or not idle:
+                raise DeliveryUncertainError(
+                    f"{kind} {key!r}: the agent is still running, or its state could not be read. Not sending again.",
+                    retry_after_seconds=self.poll_seconds,
                 )
 
-        # Crash-recovery check: if a prior process already attempted this turn, check server first!
-        if row is not None and int(row["attempts"]) > 0:
-            found_id = self._find_otid_on_server(agent_id, otid)
-            if found_id is not None:
-                self._mark_turn_committed(agent_id, turn_key, int(row["attempts"]), found_id)
-                return TurnResult(
-                    agent_id=agent_id,
-                    turn_key=turn_key,
-                    otid=otid,
-                    status="reconciled_remote",
-                    attempts=int(row["attempts"]),
-                    remote_message_id=found_id,
-                )
-
-        attempts = int(row["attempts"]) if row is not None else 0
-        recovered_approvals: list[str] = []
-        last_exc: BaseException | None = None
-        message_payload: dict[str, Any] = {
-            "role": role,
-            "content": content,
-            "otid": otid,
-        }
-
-        for idx in range(self.max_attempts):
-            attempts += 1
-            self._record_turn_attempt(agent_id, turn_key, attempts)
+        for attempt in range(1, self.max_attempts + 1):
+            sent = self._claim(kind, agent_id, key, rec)
             try:
-                resp = self._client.agents.messages.create(
-                    agent_id=agent_id,
-                    messages=[message_payload],
-                    **kwargs,
-                )
-                remote_id = self._extract_response_message_id(resp, otid)
-                self._mark_turn_committed(agent_id, turn_key, attempts, remote_id)
-                return TurnResult(
-                    agent_id=agent_id,
-                    turn_key=turn_key,
-                    otid=otid,
-                    status="sent",
-                    attempts=attempts,
-                    recovered_approvals=tuple(recovered_approvals),
-                    response=resp,
-                    remote_message_id=remote_id,
-                )
+                return _Delivery("sent", sent, send(), None)
             except Exception as exc:
-                last_exc = exc
-                self._record_turn_error(agent_id, turn_key, str(exc))
+                outcome = _outcome(exc)
+                error = f"{type(exc).__name__}: {exc}"[:500]
+                if outcome == "unknown":
+                    self._update(kind, agent_id, key, status=UNKNOWN, last_error=error)
+                    found = self._wait_for(lookup)
+                    if found is None:
+                        raise DeliveryUncertainError(
+                            f"{kind} {key!r}: the reply was lost ({error}) and the history does not show it yet. "
+                            "It may still be running. Not sending again.",
+                            retry_after_seconds=self.settle_seconds,
+                        ) from exc
+                    return _Delivery("reconciled_remote", sent, None, found)
+                if outcome == "answered":
+                    # A later step can fail after the first one was saved.
+                    ok, found = self._check(lookup)
+                    if found is not None:
+                        return _Delivery("reconciled_remote", sent, None, found)
+                    if not ok:
+                        self._update(kind, agent_id, key, status=UNKNOWN, last_error=error)
+                        raise DeliveryUncertainError(
+                            f"{kind} {key!r}: got {error}, and the history could not be read.",
+                            retry_after_seconds=self.settle_seconds,
+                        ) from exc
+                self._update(kind, agent_id, key, status=PENDING, last_error=error)
+                rec = self._load(kind, agent_id, key)
+                may_retry = outcome == "not_sent" or _status_code(exc) == 429
+                if not may_retry or attempt == self.max_attempts:
+                    raise
+                self._sleep(self.backoff_seconds * 2 ** (attempt - 1))
+        raise AssertionError("unreachable")
 
-                if _is_conflict_error(exc):
-                    pending = self.inspect_pending_approvals(agent_id)
-                    if not pending:
-                        # Active run or other 409 conflict: fail closed without blind 409 storm.
-                        raise
-                    if on_pending_approval == "fail":
-                        raise PendingApprovalError(agent_id, pending) from exc
-                    if recovered_approvals:
-                        # Already attempted stale-approval recovery once in this call: fail closed.
-                        raise PendingApprovalError(agent_id, pending) from exc
-                    cleared = self.recover_pending_approvals(
-                        agent_id,
-                        stale_after_seconds=stale_after_seconds,
-                        deny_reason=deny_reason,
-                    )
-                    recovered_approvals.extend(r.approval_request_id for r in cleared)
-                    continue
-
-                if _is_retryable_transport_or_server_error(exc):
-                    found_id = self._find_otid_on_server(agent_id, otid)
-                    if found_id is not None:
-                        self._mark_turn_committed(agent_id, turn_key, attempts, found_id)
-                        return TurnResult(
-                            agent_id=agent_id,
-                            turn_key=turn_key,
-                            otid=otid,
-                            status="reconciled_remote",
-                            attempts=attempts,
-                            recovered_approvals=tuple(recovered_approvals),
-                            remote_message_id=found_id,
-                        )
-                    if idx + 1 < self.max_attempts and self.backoff_seconds > 0:
-                        self._sleep(self.backoff_seconds * (2**idx))
-                    continue
-
-                raise
-
-        raise DeliveryUncertainError(
-            f"Turn {turn_key!r} for {agent_id} failed after {attempts} attempt(s): {last_exc}"
-        ) from last_exc
+    def _wait_for(self, lookup: Callable[[], str | None]) -> str | None:
+        waited = 0.0
+        while True:
+            _, found = self._check(lookup)
+            if found is not None or waited >= self.confirm_wait_seconds:
+                return found
+            pause = min(self.poll_seconds, self.confirm_wait_seconds - waited)
+            self._sleep(pause)
+            waited += pause
 
     @staticmethod
-    def _extract_response_message_id(resp: Any, fallback_otid: str) -> str:
-        messages = _get_field(resp, "messages")
-        if isinstance(messages, (list, tuple)):
-            for msg in messages:
-                if _get_field(msg, "otid") == fallback_otid:
-                    mid = _get_field(msg, "id")
-                    if mid is not None:
-                        return str(mid)
-            if messages:
-                mid = _get_field(messages[0], "id")
-                if mid is not None:
-                    return str(mid)
-        return fallback_otid
+    def _check(lookup: Callable[[], str | None]) -> tuple[bool, str | None]:
+        """(could we read the history, what we found). A failed read is not the same as an empty history."""
+        try:
+            return True, lookup()
+        except Exception:
+            return False, None
 
-    def _record_turn_attempt(self, agent_id: str, turn_key: str, attempts: int) -> None:
-        with self._connect() as conn:
+    # --- approvals --------------------------------------------------------------------------------
+
+    def _blocking_approvals(self, agent_id: str, request_id: str | None) -> list[PendingApproval]:
+        """The request that blocks the agent. Letta names it in the 409 body."""
+        unresolved = self.inspect_pending_approvals(agent_id)
+        if request_id is None:
+            return unresolved[:1]
+        named = [p for p in unresolved if p.approval_request_id == request_id]
+        return named or [PendingApproval(request_id, (), None, None)]
+
+    def _deny_if_stale(
+        self, agent_id: str, blocking: list[PendingApproval], stale_after_seconds: float, reason: str
+    ) -> ApprovalResult:
+        if stale_after_seconds <= 0:
+            raise ValueError("stale_after_seconds must be > 0")
+        item = blocking[0] if blocking else None
+        if item is None or item.age_seconds is None or item.age_seconds < stale_after_seconds:
+            raise PendingApprovalError(
+                agent_id, blocking,
+                f"Agent {agent_id} waits for an approval that is newer than {stale_after_seconds:.0f}s or of unknown "
+                f"age: {item.approval_request_id if item else 'unknown'}. Not denying it.",
+            )
+        return self.submit_approval(
+            agent_id, item.approval_request_id, approve=False, tool_call_ids=item.tool_call_ids, reason=reason
+        )
+
+    # --- reading from Letta -----------------------------------------------------------------------
+
+    def _newest_messages(self, agent_id: str, limit: int) -> list[Any]:
+        return list(self._reader.agents.messages.list(agent_id=agent_id, order="desc", limit=limit).items or [])
+
+    def _newest_message_id(self, agent_id: str) -> str | None:
+        newest = self._newest_messages(agent_id, 10)
+        return str(_get(newest[0], "id")) if newest else None
+
+    def _messages_after(self, agent_id: str, anchor: str | None) -> Iterator[Any]:
+        """Everything newer than `anchor`, oldest first. The SDK page fetches the next pages by itself."""
+        after = {} if anchor is None else {"after": anchor}
+        page = self._reader.agents.messages.list(agent_id=agent_id, order="asc", limit=100, **after)
+        for count, msg in enumerate(page):
+            if count >= self.max_scan:
+                raise _HistoryTooLong(f"more than {self.max_scan} messages after {anchor}")
+            yield msg
+
+    def _agent_is_idle(self, agent_id: str) -> bool:
+        try:
+            return not self._reader.runs.list(agent_id=agent_id, active=True, limit=1).items
+        except Exception:
+            return False
+
+    # --- local record -----------------------------------------------------------------------------
+
+    def _now(self) -> str:
+        return self._clock().isoformat()
+
+    def _register(self, kind: str, agent_id: str, key: str, payload: dict[str, Any]) -> dict[str, Any]:
+        digest, now = _digest(payload), self._now()
+        with _connect(self.db_path) as conn:
             conn.execute(
-                "UPDATE turn_outbox SET status = 'IN_FLIGHT', attempts = ?, updated_at = ? "
-                "WHERE agent_id = ? AND turn_key = ?",
-                (attempts, self._now_iso(), agent_id, turn_key),
+                "INSERT OR IGNORE INTO outbox (kind, agent_id, key, payload_hash, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (kind, agent_id, key, digest, PENDING, now, now),
+            )
+        rec = self._load(kind, agent_id, key)
+        if rec["payload_hash"] != digest:
+            raise PayloadMismatchError(f"{kind} {key!r} for {agent_id} was already recorded with different content")
+        return rec
+
+    def _load(self, kind: str, agent_id: str, key: str) -> dict[str, Any]:
+        with _connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM outbox WHERE kind = ? AND agent_id = ? AND key = ?", (kind, agent_id, key)
+            ).fetchone()
+        return dict(row)
+
+    def _set_anchor(self, agent_id: str, turn_key: str, anchor: str | None) -> None:
+        """The turn, if it arrives, comes after this message. Never move it once any worker has sent the turn."""
+        with _connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE outbox SET anchor = ? WHERE kind = 'turn' AND agent_id = ? AND key = ? AND attempts = 0",
+                (anchor, agent_id, turn_key),
             )
 
-    def _record_turn_error(self, agent_id: str, turn_key: str, error: str) -> None:
-        with self._connect() as conn:
+    def _claim(self, kind: str, agent_id: str, key: str, seen: dict[str, Any]) -> int:
+        """Only one worker can move the record on from the state it saw."""
+        with _connect(self.db_path) as conn:
+            won = conn.execute(
+                "UPDATE outbox SET status = ?, attempts = attempts + 1, updated_at = ? "
+                "WHERE kind = ? AND agent_id = ? AND key = ? AND status = ? AND attempts = ?",
+                (IN_FLIGHT, self._now(), kind, agent_id, key, seen["status"], seen["attempts"]),
+            ).rowcount
+        if won != 1:
+            raise DeliveryUncertainError(
+                f"{kind} {key!r}: another worker is sending it", retry_after_seconds=self.poll_seconds
+            )
+        return seen["attempts"] + 1
+
+    def _update(self, kind: str, agent_id: str, key: str, **fields: Any) -> None:
+        columns = ", ".join(f"{name} = ?" for name in fields)
+        with _connect(self.db_path) as conn:
             conn.execute(
-                "UPDATE turn_outbox SET status = 'FAILED', last_error = ?, updated_at = ? "
-                "WHERE agent_id = ? AND turn_key = ?",
-                (error[:1000], self._now_iso(), agent_id, turn_key),
+                f"UPDATE outbox SET {columns}, updated_at = ? WHERE kind = ? AND agent_id = ? AND key = ?",
+                (*fields.values(), self._now(), kind, agent_id, key),
             )
 
-    def _mark_turn_committed(
-        self, agent_id: str, turn_key: str, attempts: int, remote_message_id: str | None
-    ) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE turn_outbox SET status = 'COMMITTED', attempts = ?, "
-                "remote_message_id = ?, last_error = NULL, updated_at = ? "
-                "WHERE agent_id = ? AND turn_key = ?",
-                (attempts, remote_message_id, self._now_iso(), agent_id, turn_key),
-            )
 
-    def _record_approval_attempt(
-        self, agent_id: str, approval_request_id: str, attempts: int
-    ) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE approval_outbox SET status = 'IN_FLIGHT', attempts = ?, updated_at = ? "
-                "WHERE agent_id = ? AND approval_request_id = ?",
-                (attempts, self._now_iso(), agent_id, approval_request_id),
-            )
-
-    def _record_approval_error(
-        self, agent_id: str, approval_request_id: str, error: str
-    ) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE approval_outbox SET status = 'FAILED', last_error = ?, updated_at = ? "
-                "WHERE agent_id = ? AND approval_request_id = ?",
-                (error[:1000], self._now_iso(), agent_id, approval_request_id),
-            )
-
-    def _mark_approval_committed(
-        self, agent_id: str, approval_request_id: str, attempts: int
-    ) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE approval_outbox SET status = 'COMMITTED', attempts = ?, "
-                "last_error = NULL, updated_at = ? "
-                "WHERE agent_id = ? AND approval_request_id = ?",
-                (attempts, self._now_iso(), agent_id, approval_request_id),
-            )
-
-    def summary(self) -> dict[str, Any]:
-        """Return counts and recent rows from the SQLite outbox."""
-        with self._connect() as conn:
-            turns = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT agent_id, turn_key, otid, status, attempts, remote_message_id, last_error, updated_at "
-                    "FROM turn_outbox ORDER BY updated_at DESC"
-                ).fetchall()
-            ]
-            approvals = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT agent_id, approval_request_id, approve, otid, status, attempts, last_error, updated_at "
-                    "FROM approval_outbox ORDER BY updated_at DESC"
-                ).fetchall()
-            ]
-        return {
-            "turns_total": len(turns),
-            "turns_committed": sum(1 for t in turns if t["status"] == "COMMITTED"),
-            "approvals_total": len(approvals),
-            "approvals_committed": sum(1 for a in approvals if a["status"] == "COMMITTED"),
-            "turns": turns,
-            "approvals": approvals,
-        }
+@contextlib.contextmanager
+def _connect(path: Path) -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(str(path), timeout=30.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.row_factory = sqlite3.Row
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
-def _cli(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="letta-turn-guard",
-        description="Inspect local SQLite WAL outbox state for letta-turn-guard.",
-    )
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    st = sub.add_parser("status", help="Print outbox status as JSON")
-    st.add_argument("--db", required=True, help="Path to SQLite outbox database")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="letta_turn_guard", description="Show turns and approvals in a guard file.")
+    parser.add_argument("db", help="path to the SQLite file")
+    parser.add_argument("--open", action="store_true", help="only what is not settled")
     args = parser.parse_args(argv)
-
-    if args.cmd == "status":
-        guard = TurnGuard(client=object(), db_path=args.db)
-        print(json.dumps(guard.summary(), indent=2))
-        return 0
-    return 1
+    if not Path(args.db).is_file():
+        print(f"no such file: {args.db}", file=sys.stderr)
+        return 2
+    with _connect(Path(args.db)) as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM outbox ORDER BY updated_at DESC")]
+    if args.open:
+        rows = [r for r in rows if r["status"] != COMMITTED]
+    print(json.dumps(rows, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(_cli(sys.argv[1:]))
+    raise SystemExit(main())

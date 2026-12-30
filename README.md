@@ -1,61 +1,100 @@
 # letta-turn-guard
 
-Deterministic `otid` outbox, post-commit reconciliation, and orphaned `PENDING_APPROVAL` recovery for [`letta-client`](https://github.com/letta-ai/letta-python) (`1.12.1`).
+A lost reply must not become a second turn in the memory of a [Letta](https://github.com/letta-ai/letta) agent.
 
-## Why this exists
+`client.agents.messages.create(...)` in letta-client 1.12.1 repeats the POST up to two more times after a timeout, a 5xx or
+a 409. It sends no idempotency key. If the agent was already working on the first request, it gets the same message three
+times, keeps all three, and can call the same tool three times.
 
-In `letta-client 1.12.1`, the generated HTTP client uses `DEFAULT_MAX_RETRIES = 2`, `_idempotency_header = None`, and `_should_retry()` automatically retries `408`, `409`, `429`, and `>=500`.
+```
+letta-client 1.12.1, local stand-in for the server
 
-Two production failure modes follow directly from that behavior:
+The reply to one refund is lost, and the agent is still working
+  letta-client alone     3 requests, 3 refund turns in the agent's memory
+  with TurnGuard         1 request, then DeliveryUncertainError: not sending again
+  the same call later    1 request, 1 refund turn, status reconciled_remote
+The agent waits for an approval
+  letta-client alone     3 requests that cannot succeed, then ConflictError
+A colleague has denied a payment, and we approve it
+  with TurnGuard         ApprovalConflictError: we asked for approved, Letta has denied
+```
 
-1. **Duplicate turns after `502` / read timeout:** calling `client.agents.messages.create(agent_id=..., input="...")` sends no `otid` and no idempotency header. If the server commits the turn before a proxy returns `502` or the 60s read timeout fires, `letta-client` blind-retries `POST /v1/agents/{agent_id}/messages` up to 3 times — injecting duplicate turns into persistent agent memory and re-running stateful tools.
-2. **Permanent `409 PENDING_APPROVAL` deadlock:** if a client disconnects before answering an `approval_request_message` (see `letta-ai/letta#3206`), every subsequent `messages.create` returns `409 Conflict`. `letta-client` burns 3 blind retries with backoff and raises `ConflictError` instead of inspecting unresolved approvals.
+This is the output of `python demo_letta.py`. It runs offline.
 
-## What `TurnGuard` does
+## Use
 
-- Forces `client.with_options(max_retries=0)` so the SDK never blind-retries state-mutating `POST` requests behind the caller's back.
-- Persists every turn and approval intent in a local **SQLite WAL** ledger (`turn_outbox`, `approval_outbox`) with a deterministic SHA-256 `otid` (`ltg-turn-<32hex>`, `ltg-apr-<32hex>`).
-- On `5xx` or transport timeout, **reconciles first** via `client.agents.messages.list(agent_id=..., order="desc")` before deciding whether to retry with the same `otid`.
-- On `409 Conflict`, stops immediately (no retry storm), inspects unresolved `approval_request_message` records (single and parallel `tool_calls`), and either:
-  - fails closed with `PendingApprovalError` (`on_pending_approval="fail"`, default), or
-  - explicitly denies only approvals older than `stale_after_seconds` (`on_pending_approval="deny_stale"`), refusing to touch fresh approvals.
-- Guards `submit_approval` against duplicate sends, decision flips (`approve=True` -> `False` raises `PayloadMismatchError`), and post-commit `"No tool call is currently awaiting approval"` responses.
-
-## Quick start
+One file, standard library only, Python 3.11+. Copy `letta_turn_guard.py` into your project.
 
 ```python
 from letta_client import Letta
-from letta_turn_guard import TurnGuard
+from letta_turn_guard import DeliveryUncertainError, TurnGuard
 
-client = Letta(api_key="...")
-guard = TurnGuard(client, db_path="./letta_outbox.db")
+guard = TurnGuard(Letta(api_key="..."), "turns.db")
 
-result = guard.send_turn(
-    agent_id="agent-123",
-    turn_key="invoice-42-refund",
-    content="Refund invoice #42",
-    on_pending_approval="fail",  # or "deny_stale" with stale_after_seconds=300
-)
-print(result.status, result.otid, result.remote_message_id)
+try:
+    result = guard.send_turn("agent-123", turn_key="refund-42", content="Refund invoice 42")
+    print(result.status)  # sent, reconciled_remote or replayed_local
+except DeliveryUncertainError as exc:
+    print(f"Not known yet. Call again with the same turn_key in {exc.retry_after_seconds:.0f}s")
 ```
 
-Inspect local outbox state from the CLI:
+`turn_key` names the intent, not the text. Two real messages that both say "Continue" need two keys.
 
-```bash
-python letta_turn_guard.py status --db ./letta_outbox.db
+`python letta_turn_guard.py turns.db --open` lists what is not settled.
+
+## What it does
+
+1. Turns the SDK retries off for sending, and writes the turn to a local SQLite file before it leaves.
+2. After a lost reply, looks for its own `otid` among the messages that came after the last one it saw before sending.
+   It looks for up to 30 seconds.
+3. If the turn is there, returns `reconciled_remote`. If it is not, raises `DeliveryUncertainError` and does not send again.
+4. A later call with the same key looks again. It sends a second time only if 15 minutes have passed, Letta reports no
+   active run for the agent, and the history was read and has no such turn.
+
+**Why an empty history is not enough.** In the server source (0.16.8) the user message is stored when the first step ends,
+not when the request arrives. While the model is thinking, the history looks as if nothing came.
+
+A refused connection or a 429 is retried, because the turn certainly did not start. Other 4xx answers are raised as they are.
+
+## Approvals
+
+An agent that waits for a tool approval answers every new turn with `409 PENDING_APPROVAL`, for as long as nobody replies
+([letta#3206](https://github.com/letta-ai/letta/issues/3206), closed by the stale bot).
+
+- `send_turn` stops after one request and raises `PendingApprovalError` with the request and tool call ids.
+- With `on_pending_approval="deny_stale"` it denies the one request that Letta names, if it is older than
+  `stale_after_seconds` (one hour by default). It never denies a request that is newer or has no known age.
+- `submit_approval` reports success only for the decision that is in the history. If somebody else decided otherwise, it
+  raises `ApprovalConflictError`. In 0.16.8 the server answers 200 to an approval that is already settled, whatever it
+  says, so the status code alone proves nothing.
+
+## When not to use it
+
+Letta has its own answer for one case. With `client.conversations.messages.create(..., background=True)` and your own `otid`,
+the server recognises a repeated request and returns the stream of the first one. If you can use that, use it. This guard is
+for the blocking call on an agent.
+
+## Limits
+
+- Tested against the real letta-client 1.12.1 with a local stand-in for the server. **Never run against a live Letta server
+  or Letta Cloud.** What I say about the server comes from reading the source of 0.16.8, the last public release I found.
+  Letta Cloud may behave differently.
+- It does not promise exactly once. After 15 quiet minutes with no active run it sends again. If your first step can take
+  longer, raise `settle_seconds`. If the server does not track runs, only the clock protects you.
+- An uncertain turn needs a later call or a person. `mark_not_delivered` is for the person who has checked.
+- It protects the turn, not the tools inside it. If the agent decides to refund twice in one turn, this does not help.
+- Workers must share the same SQLite file, so one machine.
+- `replayed_local` does not return the old response, only that the turn was delivered.
+- Synchronous client only. No streaming.
+- Every new turn costs one extra read of the history, and every approval costs two.
+
+## Check it
+
 ```
-
-## Verify locally
-
-```bash
-pip install letta-client pytest
-pytest -v
-python break_it.py
+pip install letta-client==1.12.1 pytest
+pytest -q              # 64 tests
+python break_it.py     # breaks the code in 56 places, the tests must notice each one
 python demo_letta.py
 ```
 
-Zero runtime dependencies outside the Python 3.11+ standard library (`letta-client` is only used by callers and tests).
-
-## License
-
-MIT
+Not affiliated with Letta. Built with an AI coding agent. MIT license.
