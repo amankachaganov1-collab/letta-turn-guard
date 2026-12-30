@@ -65,8 +65,8 @@ An agent that waits for a tool approval answers every new turn with `409 PENDING
 - With `on_pending_approval="deny_stale"` it denies the one request that Letta names, if it is older than
   `stale_after_seconds` (one hour by default). It never denies a request that is newer or has no known age.
 - `submit_approval` reports success only for the decision that is in the history. If somebody else decided otherwise, it
-  raises `ApprovalConflictError`. In 0.16.8 the server answers 200 to an approval that is already settled, whatever it
-  says, so the status code alone proves nothing.
+  raises `ApprovalConflictError`. In 0.16.8 the server answers 200 to an approval that was settled a few messages ago,
+  whatever it says, so the status code alone proves nothing.
 
 ## When not to use it
 
@@ -78,7 +78,7 @@ for the blocking call on an agent.
 
 - Tested against the real letta-client 1.12.1 with a local stand-in for the server. **Never run against a live Letta server
   or Letta Cloud.** What I say about the server comes from reading the source of 0.16.8, the last public release I found.
-  Letta Cloud may behave differently.
+  Letta Cloud may behave differently. It can also switch the SDK retries off with an `x-should-retry: false` header.
 - It does not promise exactly once. After 15 quiet minutes with no active run it sends again. If your first step can take
   longer, raise `settle_seconds`. If the server does not track runs, only the clock protects you.
 - An uncertain turn needs a later call or a person. `mark_not_delivered` is for the person who has checked.
